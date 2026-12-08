@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+		<meta name="theme-color" content="#e7e5e4" />
+		<meta name="text-scale" content="scale" />
+		<title>MovieCat — Local Movie Catalog</title>
+		<script>
+			(() => {
+				try {
+					const saved = localStorage.getItem('moviecat_theme');
+					const savedLight = localStorage.getItem('moviecat_light_theme') || 'stone';
+					const validLight = ['stone', 'mist', 'rose', 'lavender'].includes(savedLight)
+						? savedLight
+						: 'stone';
+					const savedDark = localStorage.getItem('moviecat_dark_theme') || 'obsidian';
+					const validDark = ['obsidian', 'nordic', 'crimson', 'midnight'].includes(savedDark)
+						? savedDark
+						: 'obsidian';
+					document.documentElement.setAttribute('data-light-theme', validLight);
+					document.documentElement.setAttribute('data-dark-theme', validDark);
+					if (saved === 'dark') {
+						document.documentElement.classList.add('dark');
+					} else {
+						document.documentElement.classList.remove('dark');
+					}
+				} catch {
+					// Ignore storage errors
+				}
+			})();
+		</script>
+		%sveltekit.head%
+	</head>
+	<body
+		class="bg-lt-bg text-lt-text antialiased selection:bg-lt-accent-soft selection:text-lt-text dark:bg-dk-bg dark:text-dk-text dark:selection:bg-dk-accent dark:selection:text-dk-accent-fg"
+		data-sveltekit-preload-data="hover"
+	>
+		<div style="display: contents">%sveltekit.body%</div>
+	</body>
+</html>
