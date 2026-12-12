@@ -1,8 +1,6 @@
 <script lang="ts">
 	import AlertTriangle from 'lucide-svelte/icons/triangle-alert';
 	import ArrowLeft from 'lucide-svelte/icons/arrow-left';
-	import Check from 'lucide-svelte/icons/check';
-	import Copy from 'lucide-svelte/icons/copy';
 	import Download from 'lucide-svelte/icons/download';
 	import ExternalLink from 'lucide-svelte/icons/external-link';
 	import Play from 'lucide-svelte/icons/play';
@@ -14,23 +12,40 @@
 		open,
 		movie,
 		initialFile,
+		isHost = false,
 		onClose
 	}: {
 		open: boolean;
 		movie: MovieDto | null;
 		initialFile: MovieFileDto | null;
+		isHost?: boolean;
 		onClose: () => void;
 	} = $props();
 
 	let selectedFileId = $state<string | null>(null);
 	let forceInlineTry = $state(false);
-	let copiedUrl = $state(false);
+	let openWithError = $state<string | null>(null);
+	let openWithPending = $state(false);
+	let clientPlatform = $state<'android' | 'windows' | 'other'>('other');
+
+	$effect(() => {
+		if (typeof navigator === 'undefined') return;
+		const ua = navigator.userAgent.toLowerCase();
+		if (ua.includes('android')) {
+			clientPlatform = 'android';
+		} else if (ua.includes('windows')) {
+			clientPlatform = 'windows';
+		} else {
+			clientPlatform = 'other';
+		}
+	});
 
 	$effect(() => {
 		if (open && movie) {
 			selectedFileId = initialFile?.id ?? movie.files[0]?.id ?? null;
 			forceInlineTry = false;
-			copiedUrl = false;
+			openWithError = null;
+			openWithPending = false;
 		}
 	});
 
@@ -54,13 +69,6 @@
 		return `intent://${withoutScheme}#Intent;scheme=${scheme};package=org.videolan.vlc;type=video/*;end`;
 	});
 
-	let mxIntentUrl = $derived.by(() => {
-		if (!absoluteStreamUrl) return '#';
-		const withoutScheme = absoluteStreamUrl.replace(/^https?:\/\//i, '');
-		const scheme = absoluteStreamUrl.startsWith('https') ? 'https' : 'http';
-		return `intent://${withoutScheme}#Intent;scheme=${scheme};package=com.mxtech.videoplayer.ad;type=video/*;end`;
-	});
-
 	let genericAndroidIntentUrl = $derived.by(() => {
 		if (!absoluteStreamUrl) return '#';
 		const withoutScheme = absoluteStreamUrl.replace(/^https?:\/\//i, '');
@@ -68,14 +76,24 @@
 		return `intent://${withoutScheme}#Intent;scheme=${scheme};action=android.intent.action.VIEW;type=video/*;end`;
 	});
 
-	async function copyStreamUrl() {
-		if (!absoluteStreamUrl) return;
+	async function openWithSystemPrompt() {
+		if (!movie || !activeFile || !isHost) return;
+		openWithPending = true;
+		openWithError = null;
 		try {
-			await navigator.clipboard.writeText(absoluteStreamUrl);
-			copiedUrl = true;
-			setTimeout(() => (copiedUrl = false), 2000);
+			const res = await fetch(`/api/admin/movies/${movie.id}/open-with`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ fileId: activeFile.id })
+			});
+			if (!res.ok) {
+				const err = (await res.json().catch(() => ({}))) as { message?: string };
+				openWithError = err.message ?? 'Could not open system Open With prompt';
+			}
 		} catch {
-			// Clipboard fallback not available
+			openWithError = 'Failed to reach host server';
+		} finally {
+			openWithPending = false;
 		}
 	}
 </script>
@@ -179,43 +197,89 @@
 								External Player Recommended ({activeFile.extension.toUpperCase()})
 							</h4>
 							<p class="text-sm leading-relaxed text-lt-text-secondary dark:text-dk-muted">
-								Browsers frequently lack native audio or video codecs for
+								Browsers frequently lack native codecs for
 								<code
 									class="rounded bg-lt-bg px-1.5 py-0.5 text-lt-accent-soft-fg dark:bg-dk-elevated dark:text-dk-accent-soft-fg"
 								>
 									{activeFile.extension}
 								</code>
-								files. Because this app streams directly without server transcoding, open this stream
-								in VLC, MX Player, or Nova for smooth playback with full seeking.
+								files. Choose an external player or open the system picker below for smooth playback with
+								seeking.
 							</p>
 						</div>
 					</div>
 
+					{#if openWithError}
+						<p
+							class="rounded-xl border border-rose-600/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-800 dark:border-rose-500/30 dark:text-rose-300"
+						>
+							{openWithError}
+						</p>
+					{/if}
+
 					<div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-						<a
-							href={vlcIntentUrl}
-							rel="external"
-							class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-accent px-4 py-3 text-sm font-semibold text-lt-accent-fg transition hover:bg-lt-accent-hover dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
-						>
-							<ExternalLink class="h-4 w-4" />
-							Open in VLC (Android)
-						</a>
-						<a
-							href={mxIntentUrl}
-							rel="external"
-							class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-bg px-4 py-3 text-sm font-semibold text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
-						>
-							<ExternalLink class="h-4 w-4" />
-							Open in MX Player
-						</a>
-						<a
-							href={genericAndroidIntentUrl}
-							rel="external"
-							class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-bg px-4 py-3 text-sm font-semibold text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
-						>
-							<ExternalLink class="h-4 w-4" />
-							Nova / Choose Player
-						</a>
+						{#if isHost && clientPlatform === 'windows'}
+							<button
+								type="button"
+								disabled={openWithPending}
+								onclick={openWithSystemPrompt}
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-accent px-4 py-3 text-sm font-semibold text-lt-accent-fg transition hover:bg-lt-accent-hover disabled:opacity-50 sm:col-span-2 dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
+							>
+								<ExternalLink class="h-4 w-4" />
+								{openWithPending ? 'Opening Windows Prompt...' : 'Windows Open With...'}
+							</button>
+							<a
+								href={`${streamPath}?playlist=m3u`}
+								rel="external"
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-bg px-4 py-3 text-sm font-semibold text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+							>
+								<Play class="h-4 w-4" />
+								Stream Playlist (.m3u)
+							</a>
+						{:else if clientPlatform === 'android'}
+							<a
+								href={genericAndroidIntentUrl}
+								rel="external"
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-accent px-4 py-3 text-sm font-semibold text-lt-accent-fg transition hover:bg-lt-accent-hover sm:col-span-2 dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
+							>
+								<ExternalLink class="h-4 w-4" />
+								Open With... (Android Apps)
+							</a>
+							<a
+								href={vlcIntentUrl}
+								rel="external"
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-bg px-4 py-3 text-sm font-semibold text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+							>
+								<ExternalLink class="h-4 w-4" />
+								Open in VLC
+							</a>
+						{:else}
+							<a
+								href={`${streamPath}?playlist=m3u`}
+								rel="external"
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-accent px-4 py-3 text-sm font-semibold text-lt-accent-fg transition hover:bg-lt-accent-hover sm:col-span-2 dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
+							>
+								<ExternalLink class="h-4 w-4" />
+								Open Stream Playlist (.m3u)
+							</a>
+							<a
+								href={genericAndroidIntentUrl}
+								rel="external"
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-bg px-4 py-3 text-sm font-semibold text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+							>
+								<ExternalLink class="h-4 w-4" />
+								Android Open With...
+							</a>
+							<a
+								href={vlcIntentUrl}
+								rel="external"
+								class="inline-flex items-center justify-center gap-2 rounded-xl bg-lt-bg px-4 py-3 text-sm font-semibold text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+							>
+								<ExternalLink class="h-4 w-4" />
+								VLC (Android)
+							</a>
+						{/if}
+
 						<a
 							href={`${streamPath}?download=1`}
 							rel="external"
@@ -228,22 +292,8 @@
 					</div>
 
 					<div
-						class="flex flex-wrap items-center justify-between gap-3 border-t border-lt-border pt-4 dark:border-dk-border"
+						class="flex flex-wrap items-center justify-end gap-3 border-t border-lt-border pt-4 dark:border-dk-border"
 					>
-						<button
-							type="button"
-							onclick={copyStreamUrl}
-							class="inline-flex items-center gap-2 rounded-xl bg-lt-inset px-3.5 py-2 text-xs font-medium text-lt-text ring-1 ring-lt-border hover:bg-lt-bg dark:bg-dk-bg dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-elevated"
-						>
-							{#if copiedUrl}
-								<Check class="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-								Stream URL Copied
-							{:else}
-								<Copy class="h-4 w-4" />
-								Copy Stream URL (Desktop VLC / TV)
-							{/if}
-						</button>
-
 						<button
 							type="button"
 							onclick={() => (forceInlineTry = true)}
@@ -259,27 +309,35 @@
 			<!-- Quick External / Download bar below inline player -->
 			{#if activeFile.isNativeBrowserPlayable || forceInlineTry}
 				<div class="mt-4 flex flex-wrap items-center justify-center gap-2.5">
-					<a
-						href={vlcIntentUrl}
-						rel="external"
-						class="inline-flex items-center gap-1.5 rounded-xl bg-stone-800 px-3.5 py-2 text-xs font-medium text-stone-100 ring-1 ring-stone-700 hover:bg-stone-700 dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
-					>
-						<ExternalLink class="h-3.5 w-3.5" />
-						Open in External Player
-					</a>
-					<button
-						type="button"
-						onclick={copyStreamUrl}
-						class="inline-flex items-center gap-1.5 rounded-xl bg-stone-800 px-3.5 py-2 text-xs font-medium text-stone-100 ring-1 ring-stone-700 hover:bg-stone-700 dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
-					>
-						{#if copiedUrl}
-							<Check class="h-3.5 w-3.5 text-emerald-400" />
-							Copied URL
-						{:else}
-							<Copy class="h-3.5 w-3.5" />
-							Copy Stream URL
-						{/if}
-					</button>
+					{#if isHost && clientPlatform === 'windows'}
+						<button
+							type="button"
+							disabled={openWithPending}
+							onclick={openWithSystemPrompt}
+							class="inline-flex items-center gap-1.5 rounded-xl bg-stone-800 px-3.5 py-2 text-xs font-medium text-stone-100 ring-1 ring-stone-700 hover:bg-stone-700 disabled:opacity-50 dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+						>
+							<ExternalLink class="h-3.5 w-3.5" />
+							Windows Open With...
+						</button>
+					{:else if clientPlatform === 'android'}
+						<a
+							href={genericAndroidIntentUrl}
+							rel="external"
+							class="inline-flex items-center gap-1.5 rounded-xl bg-stone-800 px-3.5 py-2 text-xs font-medium text-stone-100 ring-1 ring-stone-700 hover:bg-stone-700 dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+						>
+							<ExternalLink class="h-3.5 w-3.5" />
+							Open With (Android)
+						</a>
+					{:else}
+						<a
+							href={`${streamPath}?playlist=m3u`}
+							rel="external"
+							class="inline-flex items-center gap-1.5 rounded-xl bg-stone-800 px-3.5 py-2 text-xs font-medium text-stone-100 ring-1 ring-stone-700 hover:bg-stone-700 dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
+						>
+							<ExternalLink class="h-3.5 w-3.5" />
+							Open Stream (.m3u)
+						</a>
+					{/if}
 					<a
 						href={`${streamPath}?download=1`}
 						rel="external"

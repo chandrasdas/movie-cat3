@@ -1483,6 +1483,7 @@
 	open={overlayStack.includes('player')}
 	movie={activeMovie}
 	initialFile={activePlayFile}
+	{isHost}
 	onClose={() => closeTopOverlay('player')}
 />
 

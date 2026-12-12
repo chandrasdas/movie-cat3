@@ -38,12 +38,25 @@
 	} = $props();
 
 	let copiedPath = $state(false);
-	let copiedStreamId = $state<string | null>(null);
 	let revealMessage = $state<string | null>(null);
+	let revealIsError = $state(false);
 	let synopsisExpanded = $state(false);
 	let posterExpanded = $state(false);
 	let detailBodyEl = $state<HTMLDivElement | null>(null);
 	let savedDetailScrollTop = 0;
+	let clientPlatform = $state<'android' | 'windows' | 'other'>('other');
+
+	$effect(() => {
+		if (typeof navigator === 'undefined') return;
+		const ua = navigator.userAgent.toLowerCase();
+		if (ua.includes('android')) {
+			clientPlatform = 'android';
+		} else if (ua.includes('windows')) {
+			clientPlatform = 'windows';
+		} else {
+			clientPlatform = 'other';
+		}
+	});
 
 	function openPosterLightbox() {
 		savedDetailScrollTop = detailBodyEl?.scrollTop ?? 0;
@@ -137,14 +150,34 @@
 	async function revealInExplorer() {
 		if (!movie) return;
 		revealMessage = null;
+		revealIsError = false;
 		try {
 			const res = await fetch(`/api/admin/movies/${movie.id}/reveal`, { method: 'POST' });
 			if (res.ok) {
 				revealMessage = 'Opened in File Explorer';
 				setTimeout(() => (revealMessage = null), 2500);
+			} else {
+				const err = (await res.json().catch(() => ({}))) as { message?: string };
+				revealIsError = true;
+				revealMessage = err.message ?? 'Could not open File Explorer';
+				setTimeout(() => (revealMessage = null), 4000);
 			}
 		} catch {
-			// Ignore
+			revealIsError = true;
+			revealMessage = 'Failed to reach host server';
+			setTimeout(() => (revealMessage = null), 4000);
+		}
+	}
+
+	async function openWithHostSystem(movieId: string, fileId: string) {
+		try {
+			await fetch(`/api/admin/movies/${movieId}/open-with`, {
+				method: 'POST',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ fileId })
+			});
+		} catch {
+			// Ignore transient error
 		}
 	}
 
@@ -155,18 +188,6 @@
 		const scheme = fullUrl.startsWith('https') ? 'https' : 'http';
 		const pkgPart = pkg ? `package=${pkg};` : 'action=android.intent.action.VIEW;';
 		return `intent://${withoutScheme}#Intent;scheme=${scheme};${pkgPart}type=video/*;end`;
-	}
-
-	async function copyStreamUrl(movieId: string, fileId: string) {
-		if (typeof window === 'undefined') return;
-		const fullUrl = `${window.location.origin}/api/stream/${movieId}/${fileId}`;
-		try {
-			await navigator.clipboard.writeText(fullUrl);
-			copiedStreamId = fileId;
-			setTimeout(() => (copiedStreamId = null), 2000);
-		} catch {
-			// Ignore
-		}
 	}
 </script>
 
@@ -498,47 +519,56 @@
 													</span>
 												</div>
 												<div class="flex flex-wrap gap-2">
+													{#if isHost && clientPlatform === 'windows'}
+														<button
+															type="button"
+															onclick={() => openWithHostSystem(movie.id, file.id)}
+															class="inline-flex items-center gap-1 rounded-lg bg-lt-accent px-2.5 py-1 font-semibold text-lt-accent-fg hover:bg-lt-accent-hover dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
+														>
+															<ExternalLink class="h-3 w-3" />
+															Windows Open With...
+														</button>
+													{/if}
+													{#if clientPlatform === 'android'}
+														<a
+															href={buildAndroidIntent(movie.id, file.id)}
+															rel="external"
+															class="inline-flex items-center gap-1 rounded-lg bg-lt-accent px-2.5 py-1 font-semibold text-lt-accent-fg hover:bg-lt-accent-hover dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
+														>
+															<ExternalLink class="h-3 w-3" />
+															Open With (Android)
+														</a>
+													{:else}
+														<a
+															href={`/api/stream/${movie.id}/${file.id}?playlist=m3u`}
+															rel="external"
+															class="inline-flex items-center gap-1 rounded-lg {isHost &&
+															clientPlatform === 'windows'
+																? 'bg-lt-bg font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border'
+																: 'bg-lt-accent font-semibold text-lt-accent-fg hover:bg-lt-accent-hover dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover'} px-2.5 py-1"
+														>
+															<ExternalLink class="h-3 w-3" />
+															Stream (.m3u)
+														</a>
+													{/if}
 													<a
 														href={buildAndroidIntent(movie.id, file.id, 'org.videolan.vlc')}
 														rel="external"
-														class="inline-flex items-center gap-1 rounded-lg bg-lt-accent px-2.5 py-1 font-semibold text-lt-accent-fg hover:bg-lt-accent-hover dark:bg-dk-accent dark:text-dk-accent-fg dark:hover:bg-dk-accent-hover"
+														class="inline-flex items-center gap-1 rounded-lg bg-lt-bg px-2.5 py-1 font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
 													>
 														<ExternalLink class="h-3 w-3" />
 														VLC
 													</a>
-													<a
-														href={buildAndroidIntent(
-															movie.id,
-															file.id,
-															'com.mxtech.videoplayer.ad'
-														)}
-														rel="external"
-														class="inline-flex items-center gap-1 rounded-lg bg-lt-bg px-2.5 py-1 font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-													>
-														<ExternalLink class="h-3 w-3" />
-														MX Player
-													</a>
-													<a
-														href={buildAndroidIntent(movie.id, file.id)}
-														rel="external"
-														class="inline-flex items-center gap-1 rounded-lg bg-lt-bg px-2.5 py-1 font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-													>
-														<ExternalLink class="h-3 w-3" />
-														Nova / External
-													</a>
-													<button
-														type="button"
-														onclick={() => copyStreamUrl(movie.id, file.id)}
-														class="inline-flex items-center gap-1 rounded-lg bg-lt-bg px-2.5 py-1 font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-													>
-														{#if copiedStreamId === file.id}
-															<Check class="h-3 w-3 text-emerald-700 dark:text-emerald-400" />
-															URL Copied
-														{:else}
-															<Copy class="h-3 w-3" />
-															Copy Stream URL
-														{/if}
-													</button>
+													{#if clientPlatform !== 'android'}
+														<a
+															href={buildAndroidIntent(movie.id, file.id)}
+															rel="external"
+															class="inline-flex items-center gap-1 rounded-lg bg-lt-bg px-2.5 py-1 font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+														>
+															<ExternalLink class="h-3 w-3" />
+															Android Open With
+														</a>
+													{/if}
 												</div>
 											</div>
 										{/if}
@@ -621,7 +651,11 @@
 									Local Disk Path (Host Only)
 								</h3>
 								{#if revealMessage}
-									<span class="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+									<span
+										class="text-xs font-medium {revealIsError
+											? 'text-rose-700 dark:text-rose-400'
+											: 'text-emerald-700 dark:text-emerald-400'}"
+									>
 										{revealMessage}
 									</span>
 								{/if}

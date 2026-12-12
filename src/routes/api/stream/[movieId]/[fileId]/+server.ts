@@ -89,10 +89,29 @@ async function handleStreamRequest(
 	}
 
 	const fileSize = stat.size;
+	const safeName = fileRow.fileName.replace(/["\\\r\n]/g, '_');
+
+	if (!isHead && event.url.searchParams.get('playlist') === 'm3u') {
+		const safeTitle = `${movie.title}${movie.year ? ` (${movie.year})` : ''} - ${safeName}`.replace(
+			/[\r\n]/g,
+			' '
+		);
+		const streamUrl = `${event.url.origin}/api/stream/${movie.id}/${fileRow.id}`;
+		const playlistBase = safeName.replace(/\.[^.]+$/, '') || 'movie';
+		const m3uBody = `#EXTM3U\n#EXTINF:-1,${safeTitle}\n${streamUrl}\n`;
+		return new Response(m3uBody, {
+			status: 200,
+			headers: {
+				'Content-Type': 'audio/x-mpegurl; charset=utf-8',
+				'Content-Disposition': `attachment; filename="${playlistBase}.m3u"`,
+				'Cache-Control': 'no-store'
+			}
+		});
+	}
+
 	const contentType =
 		VIDEO_MIME_TYPES[fileRow.extension.toLowerCase()] ?? 'application/octet-stream';
 	const download = event.url.searchParams.get('download') === '1';
-	const safeName = fileRow.fileName.replace(/["\\\r\n]/g, '_');
 
 	const baseHeaders: Record<string, string> = {
 		'Content-Type': contentType,
