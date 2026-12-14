@@ -1,6 +1,7 @@
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { clearOmdbRateLimit, getSettingsSummary, setSetting } from '#lib/server/metadata';
+import { getActiveProfileId, updateProfile } from '#lib/server/profiles';
 import { forbidIfRemote } from '#lib/server/security';
 
 export const GET: RequestHandler = async (event) => {
@@ -19,7 +20,10 @@ export const PATCH: RequestHandler = async (event) => {
 	};
 
 	if (typeof body.omdbApiKey === 'string') {
-		await setSetting('omdbApiKey', body.omdbApiKey.trim());
+		const trimmed = body.omdbApiKey.trim();
+		const activeProfileId = await getActiveProfileId();
+		await updateProfile(activeProfileId, { omdbApiKey: trimmed || null });
+		await setSetting('omdbApiKey', trimmed);
 		await clearOmdbRateLimit();
 	}
 

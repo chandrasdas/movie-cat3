@@ -1,6 +1,7 @@
-import { eq } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { db, ensureDatabaseReady } from './db';
-import { movies, settings } from './db/schema';
+import { movies, profiles, settings } from './db/schema';
+import { getActiveProfileId } from './profiles';
 import { downloadAndCacheImage } from './cache';
 import { normalizeGenres } from '#lib/shared/genres';
 import type { SearchMatchResult, SettingsDto } from '#lib/shared/types';
@@ -96,12 +97,28 @@ export async function clearOmdbRateLimit(): Promise<void> {
 	await setSetting('omdbRateLimitedMessage', '');
 }
 
+export async function getEffectiveOmdbApiKey(profileId?: string): Promise<string> {
+	await ensureDatabaseReady();
+	const targetProfileId = profileId ?? (await getActiveProfileId());
+	const profileRows = await db
+		.select({ omdbApiKey: profiles.omdbApiKey })
+		.from(profiles)
+		.where(eq(profiles.id, targetProfileId));
+	const profileKey = profileRows[0]?.omdbApiKey?.trim();
+	if (profileKey) return profileKey;
+	return ((await getSetting('omdbApiKey')) ?? '').trim();
+}
+
 export async function getSettingsSummary(): Promise<SettingsDto> {
 	await ensureDatabaseReady();
-	const apiKey = (await getSetting('omdbApiKey')) ?? '';
+	const activeProfileId = await getActiveProfileId();
+	const apiKey = await getEffectiveOmdbApiKey(activeProfileId);
 	const { limited, message } = await isOmdbRateLimitedToday();
-	const allMovies = await db.select().from(movies);
-	const missingRatingsCount = allMovies.filter((m) => m.rating === null).length;
+	const missingRows = await db
+		.select({ id: movies.id })
+		.from(movies)
+		.where(and(eq(movies.profileId, activeProfileId), isNull(movies.rating)));
+	const missingRatingsCount = missingRows.length;
 
 	const masked =
 		apiKey.length > 4
@@ -723,7 +740,7 @@ export async function searchAllProviders(
 	title: string,
 	year: number | null
 ): Promise<{ results: SearchMatchResult[]; omdbRateLimited: boolean }> {
-	const apiKey = (await getSetting('omdbApiKey'))?.trim() ?? '';
+	const apiKey = await getEffectiveOmdbApiKey();
 	const rateState = await isOmdbRateLimitedToday();
 
 	const [omdbRes, wikiResults, itunesResults] = await Promise.all([
@@ -752,7 +769,7 @@ export async function enrichSingleMovie(movieId: string): Promise<{
 
 	const searchTitle = movie.parsedTitle || movie.title;
 	const searchYear = movie.parsedYear ?? movie.year;
-	const apiKey = (await getSetting('omdbApiKey'))?.trim() ?? '';
+	const apiKey = await getEffectiveOmdbApiKey(movie.profileId);
 	const rateState = await isOmdbRateLimitedToday();
 
 	let omdbMatch: SearchMatchResult | null = null;
@@ -903,7 +920,11 @@ export async function fetchMissingOmdbRatingsForMovie(movieId: string): Promise<
 	rateLimited: boolean;
 	message: string | null;
 }> {
-	const apiKey = (await getSetting('omdbApiKey'))?.trim() ?? '';
+	const rows = await db.select().from(movies).where(eq(movies.id, movieId));
+	const movie = rows[0];
+	if (!movie) return { updated: false, rateLimited: false, message: null };
+
+	const apiKey = await getEffectiveOmdbApiKey(movie.profileId);
 	if (!apiKey) {
 		return { updated: false, rateLimited: false, message: 'OMDb API key is not configured.' };
 	}
@@ -911,10 +932,6 @@ export async function fetchMissingOmdbRatingsForMovie(movieId: string): Promise<
 	if (rateState.limited) {
 		return { updated: false, rateLimited: true, message: rateState.message };
 	}
-
-	const rows = await db.select().from(movies).where(eq(movies.id, movieId));
-	const movie = rows[0];
-	if (!movie) return { updated: false, rateLimited: false, message: null };
 
 	const res = await lookupOmdbSingle(
 		movie.title || movie.parsedTitle,

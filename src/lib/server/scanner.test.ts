@@ -1,8 +1,12 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+vi.mock('$app/env/private', () => ({ DATABASE_URL: 'file::memory:' }));
+
 import { discoverMoviesInDirectory, isJunkVideoFilename } from './discovery';
+import { scoreRelinkCandidate } from './scanner';
 import { isLocalhostAddress } from './security';
 
 describe('isLocalhostAddress', () => {
@@ -82,5 +86,132 @@ describe('discoverMoviesInDirectory', () => {
 		const br = discovered.find((m) => m.parsedTitle === 'Blade Runner 2049');
 		expect(br?.parsedYear).toBe(2017);
 		expect(br?.isMultiMovieFile).toBe(true);
+	});
+
+	it('discovers both loose root video files and all movie subfolders in mixed directories', async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), 'moviecat-mixed-'));
+		tempDirs.push(root);
+
+		// Loose movie file directly in root alongside subfolders
+		await fs.writeFile(
+			path.join(root, 'Fatal Contact (2006) BRRIP Dual Audio [Hindi-English].mkv'),
+			Buffer.alloc(1024)
+		);
+
+		// Movie subfolder with Subs auxiliary directory
+		const crashDir = path.join(root, 'Crash (2004) Hindi');
+		await fs.mkdir(path.join(crashDir, 'Subs'), { recursive: true });
+		await fs.writeFile(path.join(crashDir, 'Crash.2004.mkv'), Buffer.alloc(1024));
+		await fs.writeFile(path.join(crashDir, 'Subs', 'English.srt'), Buffer.from('subs'));
+
+		// Numbered movie subfolder without year in folder name, but year in filename
+		const xmenDir = path.join(root, '1. X-Men 1080p Hindi');
+		await fs.mkdir(xmenDir, { recursive: true });
+		await fs.writeFile(path.join(xmenDir, 'X-Men (2000) 1080p.mkv'), Buffer.alloc(1024));
+
+		// Duology collection folder with two distinct movie files
+		const redDir = path.join(root, 'RED (DUOLOGY) 720p Blu-Ray');
+		await fs.mkdir(redDir, { recursive: true });
+		await fs.writeFile(path.join(redDir, 'RED (2010).mkv'), Buffer.alloc(1024));
+		await fs.writeFile(path.join(redDir, 'RED 2 (2013).mkv'), Buffer.alloc(1024));
+
+		const discovered = await discoverMoviesInDirectory(root, { minSizeBytes: 500 });
+		expect(discovered).toHaveLength(5);
+
+		const fatal = discovered.find((m) => m.parsedTitle === 'Fatal Contact');
+		expect(fatal?.parsedYear).toBe(2006);
+		expect(fatal?.isMultiMovieFile).toBe(true);
+
+		const crash = discovered.find((m) => m.parsedTitle === 'Crash');
+		expect(crash?.parsedYear).toBe(2004);
+		expect(crash?.isMultiMovieFile).toBe(false);
+
+		const xmen = discovered.find((m) => m.parsedTitle === 'X-Men');
+		expect(xmen?.parsedYear).toBe(2000);
+		expect(xmen?.isMultiMovieFile).toBe(false);
+
+		expect(discovered.find((m) => m.parsedTitle === 'RED')?.parsedYear).toBe(2010);
+		expect(discovered.find((m) => m.parsedTitle === 'RED 2')?.parsedYear).toBe(2013);
+	});
+});
+
+describe('scoreRelinkCandidate', () => {
+	it('scores exact file name + size matches highest and rejects unrelated movies', () => {
+		const candidate = {
+			matchKey: 'e:\\cinema\\inception (2010)',
+			originalTitle: 'Inception (2010)',
+			parsedTitle: 'Inception',
+			parsedYear: 2010,
+			localFolderPath: 'E:\\Cinema\\Inception (2010)',
+			isMultiMovieFile: false,
+			localFolderJpgPath: null,
+			files: [
+				{
+					fileName: 'Inception.2010.1080p.mkv',
+					filePath: 'E:\\Cinema\\Inception (2010)\\Inception.2010.1080p.mkv',
+					extension: '.mkv',
+					sizeBytes: 2_500_000_000,
+					partIndex: 0
+				}
+			]
+		};
+
+		const matchingMovie = {
+			id: 'm1',
+			folderId: 'f1',
+			isMissing: true,
+			originalTitle: 'Inception (2010)',
+			parsedTitle: 'Inception',
+			parsedYear: 2010,
+			title: 'Inception',
+			year: 2010
+		};
+
+		const exactScore = scoreRelinkCandidate(candidate, matchingMovie, [
+			{
+				fileName: 'Inception.2010.1080p.mkv',
+				filePath: 'D:\\Old\\Inception (2010)\\Inception.2010.1080p.mkv',
+				sizeBytes: 2_500_000_000,
+				extension: '.mkv'
+			}
+		]);
+		expect(exactScore).toBe(100);
+
+		const renamedFolderScore = scoreRelinkCandidate(
+			{ ...candidate, originalTitle: 'Inception 2010' },
+			matchingMovie,
+			[
+				{
+					fileName: 'different.mkv',
+					filePath: 'D:\\Old\\Inception (2010)\\different.mkv',
+					sizeBytes: 1_000_000_000,
+					extension: '.mkv'
+				}
+			]
+		);
+		expect(renamedFolderScore).toBeGreaterThanOrEqual(65);
+
+		const unrelatedScore = scoreRelinkCandidate(
+			candidate,
+			{
+				id: 'm2',
+				folderId: 'f1',
+				isMissing: true,
+				originalTitle: 'Interstellar (2014)',
+				parsedTitle: 'Interstellar',
+				parsedYear: 2014,
+				title: 'Interstellar',
+				year: 2014
+			},
+			[
+				{
+					fileName: 'Interstellar.2014.mkv',
+					filePath: 'D:\\Old\\Interstellar (2014)\\Interstellar.2014.mkv',
+					sizeBytes: 3_000_000_000,
+					extension: '.mkv'
+				}
+			]
+		);
+		expect(unrelatedScore).toBe(0);
 	});
 });

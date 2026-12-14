@@ -27,18 +27,24 @@
 
 	// Search & Link state
 	let searchTitle = $state('');
-	let searchYear = $state('');
+	let searchYear = $state<string | number | null>('');
 	let searching = $state(false);
 	let searchResults = $state<SearchMatchResult[]>([]);
 	let searchError = $state<string | null>(null);
 	let omdbRateLimited = $state(false);
 	let saving = $state(false);
+	let saveError = $state<string | null>(null);
 
 	// Manual Edit state
 	let editTitle = $state('');
-	let editYear = $state('');
-	let editRating = $state('');
-	let editRuntime = $state('');
+	let editYear = $state<string | number | null>('');
+	let editRating = $state<string | number | null>('');
+	let editRuntime = $state<string | number | null>('');
+
+	function toTrimmedStr(value: string | number | null | undefined): string {
+		if (value === null || value === undefined) return '';
+		return String(value).trim();
+	}
 	let editContentRating = $state('');
 	let editLanguage = $state('');
 	let editGenres = $state('');
@@ -64,6 +70,7 @@
 					: '';
 			searchResults = [];
 			searchError = null;
+			saveError = null;
 
 			editTitle = movie.title;
 			editYear = movie.year ? String(movie.year) : '';
@@ -85,11 +92,11 @@
 		}
 	});
 
-	let externalImdbSearchUrl = $derived(
-		`https://www.imdb.com/find/?q=${encodeURIComponent(
-			searchYear.trim() ? `${searchTitle.trim()} ${searchYear.trim()}` : searchTitle.trim()
-		)}`
-	);
+	let externalImdbSearchUrl = $derived.by(() => {
+		const yr = toTrimmedStr(searchYear);
+		const title = searchTitle.trim();
+		return `https://www.imdb.com/find/?q=${encodeURIComponent(yr ? `${title} ${yr}` : title)}`;
+	});
 
 	async function runSearch(e?: Event) {
 		e?.preventDefault();
@@ -98,7 +105,8 @@
 		searchError = null;
 		try {
 			const params = new SvelteURLSearchParams({ title: searchTitle.trim() });
-			if (searchYear.trim()) params.set('year', searchYear.trim());
+			const yearStr = toTrimmedStr(searchYear);
+			if (yearStr) params.set('year', yearStr);
 			const res = await fetch(`/api/admin/search-metadata?${params.toString()}`);
 			if (!res.ok) {
 				throw new Error('Metadata search failed.');
@@ -142,10 +150,14 @@
 		e.preventDefault();
 		if (!movie || saving) return;
 		saving = true;
+		saveError = null;
 		try {
-			const parsedYear = editYear.trim() ? Number.parseInt(editYear.trim(), 10) : null;
-			const parsedRating = editRating.trim() ? Number.parseFloat(editRating.trim()) : null;
-			const parsedRuntime = editRuntime.trim() ? Number.parseInt(editRuntime.trim(), 10) : null;
+			const yearStr = toTrimmedStr(editYear);
+			const ratingStr = toTrimmedStr(editRating);
+			const runtimeStr = toTrimmedStr(editRuntime);
+			const parsedYear = yearStr ? Number.parseInt(yearStr, 10) : null;
+			const parsedRating = ratingStr ? Number.parseFloat(ratingStr) : null;
+			const parsedRuntime = runtimeStr ? Number.parseInt(runtimeStr, 10) : null;
 
 			const res = await fetch(`/api/admin/movies/${movie.id}`, {
 				method: 'PATCH',
@@ -153,9 +165,10 @@
 				body: JSON.stringify({
 					manualEdit: {
 						title: editTitle.trim() || movie.title,
-						year: Number.isFinite(parsedYear) ? parsedYear : null,
-						rating: Number.isFinite(parsedRating) ? parsedRating : null,
-						runtimeMinutes: Number.isFinite(parsedRuntime) ? parsedRuntime : null,
+						year: parsedYear !== null && Number.isFinite(parsedYear) ? parsedYear : null,
+						rating: parsedRating !== null && Number.isFinite(parsedRating) ? parsedRating : null,
+						runtimeMinutes:
+							parsedRuntime !== null && Number.isFinite(parsedRuntime) ? parsedRuntime : null,
 						contentRating: editContentRating.trim() || null,
 						language: editLanguage.trim() || null,
 						genres: editGenres,
@@ -176,7 +189,12 @@
 				const data = (await res.json()) as { movie: MovieDto };
 				onUpdated(data.movie);
 				onClose();
+			} else {
+				const err = (await res.json().catch(() => ({}))) as { message?: string };
+				saveError = err.message ?? 'Could not save metadata.';
 			}
+		} catch (err) {
+			saveError = err instanceof Error ? err.message : 'Save failed.';
 		} finally {
 			saving = false;
 		}
@@ -387,6 +405,13 @@
 					</div>
 				{:else}
 					<form onsubmit={saveManualEdit} class="space-y-4">
+						{#if saveError}
+							<p
+								class="rounded-xl border border-rose-600/30 bg-rose-500/15 px-3 py-2 text-xs text-rose-900 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300"
+							>
+								{saveError}
+							</p>
+						{/if}
 						<div class="grid grid-cols-1 gap-3 sm:grid-cols-2">
 							<label class="block space-y-1 sm:col-span-2">
 								<span class="text-xs font-medium text-lt-text-secondary dark:text-dk-text">

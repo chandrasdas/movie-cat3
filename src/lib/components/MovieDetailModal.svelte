@@ -1,21 +1,36 @@
 <script lang="ts">
 	import AlertTriangle from 'lucide-svelte/icons/triangle-alert';
 	import ArrowLeft from 'lucide-svelte/icons/arrow-left';
+	import ArrowUp from 'lucide-svelte/icons/arrow-up';
 	import Check from 'lucide-svelte/icons/check';
+	import CheckCircle2 from 'lucide-svelte/icons/circle-check';
 	import Clock from 'lucide-svelte/icons/clock';
 	import Copy from 'lucide-svelte/icons/copy';
 	import Download from 'lucide-svelte/icons/download';
+	import EyeOff from 'lucide-svelte/icons/eye-off';
 	import ExternalLink from 'lucide-svelte/icons/external-link';
 	import Film from 'lucide-svelte/icons/film';
+	import Folder from 'lucide-svelte/icons/folder';
 	import FolderOpen from 'lucide-svelte/icons/folder-open';
 	import Globe from 'lucide-svelte/icons/globe';
+	import HardDrive from 'lucide-svelte/icons/hard-drive';
+	import Loader2 from 'lucide-svelte/icons/loader-circle';
 	import Pencil from 'lucide-svelte/icons/pencil';
 	import Play from 'lucide-svelte/icons/play';
 	import Star from 'lucide-svelte/icons/star';
+	import Trash2 from 'lucide-svelte/icons/trash-2';
 	import X from 'lucide-svelte/icons/x';
 	import ZoomIn from 'lucide-svelte/icons/zoom-in';
 	import type { MovieDto, MovieFileDto } from '#lib/shared/types';
 	import { formatBytes, formatRuntime, truncateSynopsis } from '#lib/shared/types';
+
+	interface BrowseDirWithFiles {
+		currentPath: string | null;
+		parentPath: string | null;
+		drives: Array<{ name: string; path: string }>;
+		directories: Array<{ name: string; path: string }>;
+		videoFiles?: Array<{ name: string; path: string; extension: string; sizeBytes: number }>;
+	}
 
 	let {
 		open,
@@ -25,7 +40,10 @@
 		onPlayFile,
 		onFilterByDirector,
 		onFilterByCast,
-		onOpenEdit
+		onOpenEdit,
+		onToggleWatched,
+		onDeleteMovie,
+		onMovieUpdated
 	}: {
 		open: boolean;
 		movie: MovieDto | null;
@@ -35,7 +53,138 @@
 		onFilterByDirector: (name: string) => void;
 		onFilterByCast: (name: string) => void;
 		onOpenEdit: (movie: MovieDto) => void;
+		onToggleWatched: (movie: MovieDto) => Promise<void>;
+		onDeleteMovie: (movie: MovieDto) => Promise<void>;
+		onMovieUpdated: (updated: MovieDto) => Promise<void>;
 	} = $props();
+
+	let togglingWatched = $state(false);
+	let confirmDelete = $state(false);
+	let deletingMovie = $state(false);
+	let deleteError = $state<string | null>(null);
+
+	let showRelocateBrowser = $state(false);
+	let browseLoading = $state(false);
+	let relocating = $state(false);
+	let pickingNative = $state(false);
+	let relocatePathInput = $state('');
+	let relocateError = $state<string | null>(null);
+	let relocateSuccess = $state<string | null>(null);
+	let browseData = $state<BrowseDirWithFiles | null>(null);
+
+	async function loadBrowsePath(targetPath?: string) {
+		browseLoading = true;
+		relocateError = null;
+		try {
+			const url = targetPath
+				? `/api/admin/browse?includeFiles=1&path=${encodeURIComponent(targetPath)}`
+				: '/api/admin/browse?includeFiles=1';
+			const res = await fetch(url);
+			if (!res.ok) {
+				if (targetPath) {
+					const fallbackRes = await fetch('/api/admin/browse?includeFiles=1');
+					if (fallbackRes.ok) {
+						browseData = (await fallbackRes.json()) as BrowseDirWithFiles;
+						showRelocateBrowser = true;
+						return;
+					}
+				}
+				throw new Error('Unable to browse folder.');
+			}
+			browseData = (await res.json()) as BrowseDirWithFiles;
+			showRelocateBrowser = true;
+		} catch (err) {
+			relocateError = err instanceof Error ? err.message : 'Browse failed.';
+		} finally {
+			browseLoading = false;
+		}
+	}
+
+	async function openRelocateBrowser() {
+		relocateSuccess = null;
+		relocateError = null;
+		if (showRelocateBrowser) {
+			showRelocateBrowser = false;
+			return;
+		}
+		relocatePathInput = movie?.localFolderPath ?? '';
+		await loadBrowsePath(movie?.localFolderPath ?? undefined);
+	}
+
+	async function relocateToPath(targetPath: string) {
+		if (!movie || !isHost || relocating) return;
+		const trimmed = targetPath.trim();
+		if (!trimmed) return;
+		relocating = true;
+		relocateError = null;
+		relocateSuccess = null;
+		try {
+			const res = await fetch(`/api/admin/movies/${movie.id}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({ relocatePath: trimmed })
+			});
+			const data = (await res.json().catch(() => ({}))) as {
+				movie?: MovieDto;
+				message?: string;
+			};
+			if (!res.ok || !data.movie) {
+				throw new Error(data.message ?? 'Could not link video location.');
+			}
+			await onMovieUpdated(data.movie);
+			showRelocateBrowser = false;
+			relocateSuccess = 'Movie video location updated.';
+			setTimeout(() => (relocateSuccess = null), 3500);
+		} catch (err) {
+			relocateError = err instanceof Error ? err.message : 'Relocate failed.';
+		} finally {
+			relocating = false;
+		}
+	}
+
+	async function pickNativeRelocateFolder() {
+		if (!isHost || pickingNative) return;
+		pickingNative = true;
+		relocateError = null;
+		try {
+			const res = await fetch('/api/admin/native-picker', { method: 'POST' });
+			if (res.ok) {
+				const data = (await res.json()) as { path: string | null };
+				if (data.path) {
+					relocatePathInput = data.path;
+					await loadBrowsePath(data.path);
+				}
+			}
+		} catch {
+			relocateError = 'Native folder picker unavailable.';
+		} finally {
+			pickingNative = false;
+		}
+	}
+
+	async function handleToggleWatched() {
+		if (!movie || !isHost || togglingWatched) return;
+		togglingWatched = true;
+		try {
+			await onToggleWatched(movie);
+		} finally {
+			togglingWatched = false;
+		}
+	}
+
+	async function handleDeleteMovie() {
+		if (!movie || !isHost || deletingMovie) return;
+		deletingMovie = true;
+		deleteError = null;
+		try {
+			await onDeleteMovie(movie);
+			confirmDelete = false;
+		} catch (err) {
+			deleteError = err instanceof Error ? err.message : 'Could not delete movie entry.';
+		} finally {
+			deletingMovie = false;
+		}
+	}
 
 	let copiedPath = $state(false);
 	let revealMessage = $state<string | null>(null);
@@ -75,11 +224,21 @@
 	$effect(() => {
 		if (!open) {
 			posterExpanded = false;
+			confirmDelete = false;
+			deleteError = null;
+			showRelocateBrowser = false;
+			relocateError = null;
+			relocateSuccess = null;
 			return;
 		}
 		if (movie?.id) {
 			synopsisExpanded = false;
 			posterExpanded = false;
+			confirmDelete = false;
+			deleteError = null;
+			showRelocateBrowser = false;
+			relocateError = null;
+			relocateSuccess = null;
 		}
 	});
 
@@ -225,12 +384,44 @@
 					{#if isHost}
 						<button
 							type="button"
+							disabled={togglingWatched}
+							onclick={handleToggleWatched}
+							aria-pressed={movie.watched}
+							title={movie.watched ? 'Click to mark as unwatched' : 'Click to mark as watched'}
+							class="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold ring-1 transition disabled:opacity-50 {movie.watched
+								? 'bg-emerald-500/15 text-emerald-900 ring-emerald-600/35 hover:bg-emerald-500/25 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-500/40'
+								: 'bg-lt-bg text-lt-text ring-lt-border hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border'}"
+						>
+							{#if movie.watched}
+								<CheckCircle2 class="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+								Watched
+							{:else}
+								<EyeOff class="h-3.5 w-3.5 text-lt-muted dark:text-dk-muted" />
+								Unwatched
+							{/if}
+						</button>
+						<button
+							type="button"
 							onclick={() => onOpenEdit(movie)}
 							class="inline-flex items-center gap-1.5 rounded-xl bg-lt-accent-soft px-3 py-1.5 text-xs font-semibold text-lt-accent-soft-fg ring-1 ring-lt-accent/30 hover:bg-lt-accent-soft dark:bg-dk-accent-soft dark:text-dk-accent-soft-fg dark:ring-dk-border dark:hover:bg-dk-elevated"
 						>
 							<Pencil class="h-3.5 w-3.5" />
 							Edit / Fix Match
 						</button>
+					{:else}
+						<span
+							class="inline-flex items-center gap-1.5 rounded-xl px-3 py-1.5 text-xs font-semibold ring-1 {movie.watched
+								? 'bg-emerald-500/15 text-emerald-900 ring-emerald-600/35 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-500/40'
+								: 'bg-lt-bg text-lt-muted ring-lt-border dark:bg-dk-elevated dark:text-dk-muted dark:ring-dk-border'}"
+						>
+							{#if movie.watched}
+								<CheckCircle2 class="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+								Watched
+							{:else}
+								<EyeOff class="h-3.5 w-3.5" />
+								Unwatched
+							{/if}
+						</span>
 					{/if}
 					<button
 						type="button"
@@ -340,11 +531,24 @@
 										{movie.language}
 									</span>
 								{/if}
+								<span
+									class="inline-flex items-center gap-1 rounded-full px-2.5 py-1 ring-1 {movie.watched
+										? 'bg-emerald-500/15 text-emerald-900 ring-emerald-600/30 dark:bg-emerald-500/20 dark:text-emerald-300 dark:ring-emerald-500/40'
+										: 'bg-lt-bg/90 text-lt-muted ring-lt-border dark:bg-dk-elevated dark:text-dk-muted dark:ring-dk-border'}"
+								>
+									{#if movie.watched}
+										<CheckCircle2 class="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+										Watched
+									{:else}
+										<EyeOff class="h-3.5 w-3.5" />
+										Unwatched
+									{/if}
+								</span>
 								{#if movie.isMissing}
 									<span
 										class="rounded-full bg-rose-500/15 px-2.5 py-1 text-rose-800 ring-1 ring-rose-500/30 dark:bg-rose-500/20 dark:text-rose-300 dark:ring-rose-500/40"
 									>
-										Missing / Unavailable
+										Missing from PC / Device
 									</span>
 								{/if}
 							</div>
@@ -450,6 +654,252 @@
 							Video Files ({movie.files.length})
 						</h3>
 
+						{#if movie.isMissing}
+							<div
+								class="flex flex-col gap-3 rounded-xl border border-rose-500/30 bg-rose-500/10 p-3.5 text-xs text-rose-900 dark:border-rose-500/35 dark:bg-rose-500/15 dark:text-rose-200"
+							>
+								<div class="flex items-start gap-2.5">
+									<AlertTriangle class="mt-0.5 h-4 w-4 shrink-0 text-rose-700 dark:text-rose-400" />
+									<div class="space-y-1">
+										<p class="font-semibold">Missing from PC or Device</p>
+										<p class="leading-relaxed opacity-90">
+											The video file(s) for this movie were not found on disk during the last scan.
+											Your movie details and watched status are preserved. If you moved the movie to
+											another folder, run Scan to relink it automatically.
+										</p>
+									</div>
+								</div>
+								{#if isHost}
+									<div class="flex flex-wrap items-center gap-2 pl-6">
+										<button
+											type="button"
+											onclick={openRelocateBrowser}
+											class="inline-flex items-center gap-1.5 rounded-lg bg-lt-accent px-3 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-lt-accent-hover dark:bg-dk-accent dark:text-dk-accent-fg"
+										>
+											<FolderOpen class="h-3.5 w-3.5" />
+											{showRelocateBrowser
+												? 'Hide Folder Browser'
+												: 'Browse Folder to Locate Video'}
+										</button>
+										{#if confirmDelete}
+											<button
+												type="button"
+												disabled={deletingMovie}
+												onclick={handleDeleteMovie}
+												class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+											>
+												<Trash2 class="h-3.5 w-3.5" />
+												{deletingMovie ? 'Removing...' : 'Confirm Delete Entry'}
+											</button>
+											<button
+												type="button"
+												disabled={deletingMovie}
+												onclick={() => (confirmDelete = false)}
+												class="rounded-lg bg-lt-surface px-3 py-1.5 text-xs font-medium text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated dark:bg-dk-surface dark:text-dk-text dark:ring-dk-border"
+											>
+												Cancel
+											</button>
+										{:else}
+											<button
+												type="button"
+												onclick={() => (confirmDelete = true)}
+												class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600/15 px-3 py-1.5 text-xs font-semibold text-rose-900 ring-1 ring-rose-600/30 hover:bg-rose-600/25 dark:bg-rose-500/20 dark:text-rose-200 dark:ring-rose-500/40"
+											>
+												<Trash2 class="h-3.5 w-3.5" />
+												Delete Missing Entry
+											</button>
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
+
+						{#if relocateSuccess}
+							<div
+								class="rounded-xl border border-emerald-600/30 bg-emerald-500/15 p-3 text-xs font-medium text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-300"
+							>
+								{relocateSuccess}
+							</div>
+						{/if}
+
+						{#if isHost && showRelocateBrowser}
+							<div
+								class="space-y-3 rounded-xl border border-lt-border bg-lt-inset p-4 dark:border-dk-border dark:bg-dk-bg"
+							>
+								<div class="flex flex-wrap items-center justify-between gap-2">
+									<h4
+										class="text-xs font-semibold tracking-wider text-lt-muted uppercase dark:text-dk-muted"
+									>
+										Locate Movie Video Manually
+									</h4>
+									<button
+										type="button"
+										onclick={() => (showRelocateBrowser = false)}
+										aria-label="Close folder browser"
+										class="rounded p-1 text-lt-muted hover:text-lt-text dark:text-dk-muted dark:hover:text-dk-text"
+									>
+										<X class="h-4 w-4" />
+									</button>
+								</div>
+
+								<form
+									onsubmit={(e) => {
+										e.preventDefault();
+										void relocateToPath(relocatePathInput);
+									}}
+									class="flex flex-col gap-2 sm:flex-row"
+								>
+									<input
+										type="text"
+										bind:value={relocatePathInput}
+										placeholder="D:\Movies\Movie Folder or D:\Movies\movie.mkv"
+										class="flex-1 rounded-xl border border-lt-border bg-lt-surface px-3 py-1.5 text-xs text-lt-text placeholder-lt-subtle focus:border-lt-accent focus:outline-none dark:border-dk-border dark:bg-dk-surface dark:text-dk-text dark:placeholder-dk-muted"
+									/>
+									<div class="flex gap-2">
+										<button
+											type="submit"
+											disabled={relocating || !relocatePathInput.trim()}
+											class="rounded-xl bg-lt-accent px-3 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-lt-accent-hover disabled:opacity-50 dark:bg-dk-accent dark:text-dk-accent-fg"
+										>
+											{relocating ? 'Linking...' : 'Link Path'}
+										</button>
+										<button
+											type="button"
+											disabled={pickingNative}
+											onclick={pickNativeRelocateFolder}
+											class="inline-flex items-center gap-1 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated disabled:opacity-50 dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border"
+										>
+											{#if pickingNative}
+												<Loader2 class="h-3.5 w-3.5 animate-spin" />
+											{:else}
+												<FolderOpen
+													class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+												/>
+											{/if}
+											OS Picker
+										</button>
+									</div>
+								</form>
+
+								{#if relocateError}
+									<p
+										class="rounded-lg bg-rose-500/15 px-3 py-2 text-xs text-rose-800 dark:text-rose-300"
+									>
+										{relocateError}
+									</p>
+								{/if}
+
+								{#if browseData}
+									<div
+										class="rounded-xl border border-lt-border bg-lt-surface p-3 dark:border-dk-border dark:bg-dk-surface"
+									>
+										<div
+											class="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-lt-border pb-2 dark:border-dk-border"
+										>
+											<div class="flex min-w-0 items-center gap-2">
+												<button
+													type="button"
+													onclick={() => loadBrowsePath(browseData?.parentPath ?? undefined)}
+													disabled={!browseData.currentPath || browseLoading}
+													class="inline-flex items-center gap-1 rounded-lg bg-lt-bg px-2.5 py-1 text-xs text-lt-text hover:bg-lt-elevated disabled:opacity-40 dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+												>
+													<ArrowUp class="h-3.5 w-3.5" />
+													Up
+												</button>
+												<span
+													class="truncate font-mono text-xs text-lt-text-secondary dark:text-dk-text"
+												>
+													{browseData.currentPath ?? 'Drives'}
+												</span>
+											</div>
+
+											{#if browseData.currentPath}
+												<button
+													type="button"
+													disabled={relocating}
+													onclick={() => relocateToPath(browseData!.currentPath!)}
+													class="rounded-lg bg-lt-accent px-3 py-1 text-xs font-semibold text-lt-accent-fg hover:bg-lt-accent-hover disabled:opacity-50 dark:bg-dk-accent dark:text-dk-accent-fg"
+												>
+													Select This Folder
+												</button>
+											{/if}
+										</div>
+
+										{#if browseLoading}
+											<div
+												class="flex items-center justify-center py-6 text-xs text-lt-muted dark:text-dk-muted"
+											>
+												<Loader2 class="mr-2 h-4 w-4 animate-spin" />
+												Loading...
+											</div>
+										{:else}
+											<div class="max-h-60 space-y-2 overflow-y-auto">
+												{#if browseData.directories.length > 0}
+													<div class="grid grid-cols-1 gap-1 sm:grid-cols-2">
+														{#each browseData.directories as dir (dir.path)}
+															<button
+																type="button"
+																onclick={() => {
+																	relocatePathInput = dir.path;
+																	void loadBrowsePath(dir.path);
+																}}
+																class="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-lt-text hover:bg-lt-bg dark:text-dk-text dark:hover:bg-dk-elevated"
+															>
+																{#if browseData.currentPath === null}
+																	<HardDrive
+																		class="h-4 w-4 shrink-0 text-sky-700 dark:text-sky-400"
+																	/>
+																{:else}
+																	<Folder
+																		class="h-4 w-4 shrink-0 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+																	/>
+																{/if}
+																<span class="truncate">{dir.name}</span>
+															</button>
+														{/each}
+													</div>
+												{/if}
+
+												{#if browseData.videoFiles && browseData.videoFiles.length > 0}
+													<div
+														class="space-y-1 border-t border-lt-border pt-2 dark:border-dk-border"
+													>
+														<p class="text-xs font-semibold text-lt-muted dark:text-dk-muted">
+															Video Files (click to link directly):
+														</p>
+														{#each browseData.videoFiles as vf (vf.path)}
+															<button
+																type="button"
+																disabled={relocating}
+																onclick={() => relocateToPath(vf.path)}
+																class="flex w-full items-center justify-between gap-2 rounded-lg bg-lt-bg/70 px-2.5 py-1.5 text-left text-xs text-lt-text hover:bg-lt-accent-soft/60 disabled:opacity-50 dark:bg-dk-bg dark:text-dk-text dark:hover:bg-dk-accent-soft"
+															>
+																<span class="flex min-w-0 items-center gap-2">
+																	<Film
+																		class="h-3.5 w-3.5 shrink-0 text-emerald-700 dark:text-emerald-400"
+																	/>
+																	<span class="truncate font-medium">{vf.name}</span>
+																</span>
+																<span
+																	class="shrink-0 font-mono text-xs text-lt-muted dark:text-dk-muted"
+																>
+																	{formatBytes(vf.sizeBytes)}
+																</span>
+															</button>
+														{/each}
+													</div>
+												{:else if browseData.directories.length === 0}
+													<p class="py-4 text-center text-xs text-lt-muted dark:text-dk-muted">
+														No subfolders or video files found here.
+													</p>
+												{/if}
+											</div>
+										{/if}
+									</div>
+								{/if}
+							</div>
+						{/if}
+
 						{#if movie.files.length === 0}
 							<p
 								class="rounded-xl bg-lt-bg/70 p-4 text-sm text-lt-muted dark:bg-dk-bg dark:text-dk-muted"
@@ -477,7 +927,9 @@
 													</span>
 													<span>{formatBytes(file.sizeBytes)}</span>
 													{#if file.isMissing}
-														<span class="text-rose-700 dark:text-rose-400">Missing on disk</span>
+														<span class="text-rose-700 dark:text-rose-400">
+															Missing from PC / Device
+														</span>
 													{/if}
 												</div>
 											</div>
@@ -639,8 +1091,8 @@
 						</div>
 					</div>
 
-					<!-- Host-Only Local Folder Path & Explorer Reveal -->
-					{#if isHost && movie.localFolderPath}
+					<!-- Host-Only Local Folder Path & Library Actions -->
+					{#if isHost}
 						<div
 							class="space-y-2 rounded-xl border border-lt-border bg-lt-inset p-4 dark:border-dk-border dark:bg-dk-bg"
 						>
@@ -648,7 +1100,7 @@
 								<h3
 									class="text-xs font-semibold tracking-wider text-lt-muted uppercase dark:text-dk-muted"
 								>
-									Local Disk Path (Host Only)
+									Host Library Actions
 								</h3>
 								{#if revealMessage}
 									<span
@@ -660,33 +1112,83 @@
 									</span>
 								{/if}
 							</div>
-							<p class="font-mono text-xs break-all text-lt-text-secondary dark:text-dk-muted">
-								{movie.localFolderPath}
-							</p>
-							<div class="flex flex-wrap gap-2 pt-1">
-								<button
-									type="button"
-									onclick={copyLocalPath}
-									class="inline-flex items-center gap-1.5 rounded-lg bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-								>
-									{#if copiedPath}
-										<Check class="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
-										Copied
-									{:else}
-										<Copy class="h-3.5 w-3.5" />
-										Copy Path
+							{#if movie.localFolderPath}
+								<p class="font-mono text-xs break-all text-lt-text-secondary dark:text-dk-muted">
+									{movie.localFolderPath}
+								</p>
+							{/if}
+							{#if deleteError}
+								<p class="text-xs font-medium text-rose-700 dark:text-rose-400">{deleteError}</p>
+							{/if}
+							<div class="flex flex-wrap items-center justify-between gap-2 pt-1">
+								<div class="flex flex-wrap gap-2">
+									<button
+										type="button"
+										onclick={openRelocateBrowser}
+										class="inline-flex items-center gap-1.5 rounded-lg bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+									>
+										<FolderOpen
+											class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+										/>
+										{showRelocateBrowser ? 'Hide Folder Browser' : 'Browse / Locate Video'}
+									</button>
+									{#if movie.localFolderPath}
+										<button
+											type="button"
+											onclick={copyLocalPath}
+											class="inline-flex items-center gap-1.5 rounded-lg bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+										>
+											{#if copiedPath}
+												<Check class="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400" />
+												Copied
+											{:else}
+												<Copy class="h-3.5 w-3.5" />
+												Copy Path
+											{/if}
+										</button>
+										<button
+											type="button"
+											onclick={revealInExplorer}
+											class="inline-flex items-center gap-1.5 rounded-lg bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+										>
+											<FolderOpen
+												class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+											/>
+											Reveal in File Explorer
+										</button>
 									{/if}
-								</button>
-								<button
-									type="button"
-									onclick={revealInExplorer}
-									class="inline-flex items-center gap-1.5 rounded-lg bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-								>
-									<FolderOpen
-										class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
-									/>
-									Reveal in File Explorer
-								</button>
+								</div>
+
+								<div class="flex flex-wrap items-center gap-2">
+									{#if confirmDelete}
+										<button
+											type="button"
+											disabled={deletingMovie}
+											onclick={handleDeleteMovie}
+											class="inline-flex items-center gap-1.5 rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+										>
+											<Trash2 class="h-3.5 w-3.5" />
+											{deletingMovie ? 'Removing...' : 'Confirm Remove'}
+										</button>
+										<button
+											type="button"
+											disabled={deletingMovie}
+											onclick={() => (confirmDelete = false)}
+											class="rounded-lg bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+										>
+											Cancel
+										</button>
+									{:else}
+										<button
+											type="button"
+											onclick={() => (confirmDelete = true)}
+											class="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-800 hover:bg-rose-500/25 dark:text-rose-300"
+										>
+											<Trash2 class="h-3.5 w-3.5" />
+											Remove from Library
+										</button>
+									{/if}
+								</div>
 							</div>
 						</div>
 					{/if}

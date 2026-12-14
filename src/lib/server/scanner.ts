@@ -3,9 +3,9 @@ import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
-import { eq, inArray } from 'drizzle-orm';
+import { and, eq, inArray } from 'drizzle-orm';
 import { db, ensureDatabaseReady } from './db';
-import { folders, movieFiles, movies } from './db/schema';
+import { folders, movieFiles, movies, type MovieFileRow, type MovieRow } from './db/schema';
 import {
 	enrichSingleMovie,
 	fetchMissingOmdbRatingsForMovie,
@@ -14,9 +14,11 @@ import {
 import {
 	discoverMoviesInDirectory,
 	isHiddenOrSystemDirName,
+	isJunkVideoFilename,
 	type DiscoveredMovieCandidate
 } from './discovery';
-import { type ScanLogEntry, type ScanProgressState } from '#lib/shared/types';
+import { getActiveProfileId } from './profiles';
+import { ALL_VIDEO_EXTENSIONS, type ScanLogEntry, type ScanProgressState } from '#lib/shared/types';
 
 const execFileAsync = promisify(execFile);
 
@@ -25,11 +27,19 @@ export interface DirectoryEntry {
 	path: string;
 }
 
+export interface VideoFileEntry {
+	name: string;
+	path: string;
+	extension: string;
+	sizeBytes: number;
+}
+
 export interface DirectoryBrowseResult {
 	currentPath: string | null;
 	parentPath: string | null;
 	drives: DirectoryEntry[];
 	directories: DirectoryEntry[];
+	videoFiles?: VideoFileEntry[];
 }
 
 async function listWindowsDrives(): Promise<DirectoryEntry[]> {
@@ -50,7 +60,10 @@ async function listWindowsDrives(): Promise<DirectoryEntry[]> {
 	return drives;
 }
 
-export async function browseDirectories(targetPath?: string): Promise<DirectoryBrowseResult> {
+export async function browseDirectories(
+	targetPath?: string,
+	options: { includeFiles?: boolean } = {}
+): Promise<DirectoryBrowseResult> {
 	const isWindows = process.platform === 'win32';
 	const drives = isWindows ? await listWindowsDrives() : [{ name: '/', path: '/' }];
 
@@ -59,7 +72,8 @@ export async function browseDirectories(targetPath?: string): Promise<DirectoryB
 			currentPath: null,
 			parentPath: null,
 			drives,
-			directories: drives
+			directories: drives,
+			...(options.includeFiles ? { videoFiles: [] } : {})
 		};
 	}
 
@@ -67,16 +81,38 @@ export async function browseDirectories(targetPath?: string): Promise<DirectoryB
 	const entries = await fs.readdir(resolved, { withFileTypes: true });
 
 	const directories: DirectoryEntry[] = [];
+	const videoFiles: VideoFileEntry[] = [];
+
 	for (const entry of entries) {
-		if (!entry.isDirectory()) continue;
-		if (isHiddenOrSystemDirName(entry.name)) continue;
-		directories.push({
-			name: entry.name,
-			path: path.join(resolved, entry.name)
-		});
+		if (entry.isDirectory()) {
+			if (isHiddenOrSystemDirName(entry.name)) continue;
+			directories.push({
+				name: entry.name,
+				path: path.join(resolved, entry.name)
+			});
+			continue;
+		}
+
+		if (options.includeFiles && entry.isFile()) {
+			const ext = path.extname(entry.name).toLowerCase();
+			if (!ALL_VIDEO_EXTENSIONS.has(ext) || isJunkVideoFilename(entry.name)) continue;
+			const fullPath = path.join(resolved, entry.name);
+			try {
+				const st = await fs.stat(fullPath);
+				videoFiles.push({
+					name: entry.name,
+					path: fullPath,
+					extension: ext,
+					sizeBytes: st.size
+				});
+			} catch {
+				// Skip unreadable file
+			}
+		}
 	}
 
 	directories.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
+	videoFiles.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 
 	const parsed = path.parse(resolved);
 	const parentPath = parsed.root === resolved ? null : path.dirname(resolved);
@@ -85,7 +121,8 @@ export async function browseDirectories(targetPath?: string): Promise<DirectoryB
 		currentPath: resolved,
 		parentPath,
 		drives,
-		directories
+		directories,
+		...(options.includeFiles ? { videoFiles } : {})
 	};
 }
 
@@ -131,6 +168,104 @@ if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
 }
 
 // ============================================================================
+// Relinking Helper (Pure matching for moved / missing movies)
+// ============================================================================
+
+const GENERIC_VIDEO_STEMS = new Set(['movie', 'video', 'film', 'feature', 'main', 'cd1', 'cd2']);
+
+function normalizeMatchText(text: string): string {
+	return text
+		.toLowerCase()
+		.replace(/[^a-z0-9]+/g, ' ')
+		.trim();
+}
+
+export interface RelinkMovieSummary {
+	id: string;
+	folderId: string;
+	isMissing: boolean;
+	originalTitle: string;
+	parsedTitle: string;
+	parsedYear: number | null;
+	title: string;
+	year: number | null;
+}
+
+export interface RelinkFileSummary {
+	fileName: string;
+	filePath: string;
+	sizeBytes: number;
+	extension: string;
+}
+
+export function scoreRelinkCandidate(
+	candidate: DiscoveredMovieCandidate,
+	existingMovie: RelinkMovieSummary,
+	existingFiles: RelinkFileSummary[]
+): number {
+	// 1. Exact video file match (filename + exact byte size)
+	for (const cf of candidate.files) {
+		const cfName = cf.fileName.toLowerCase();
+		for (const ef of existingFiles) {
+			if (ef.fileName.toLowerCase() === cfName) {
+				if (cf.sizeBytes > 0 && ef.sizeBytes === cf.sizeBytes) {
+					return 100;
+				}
+				const stem = path.basename(cfName, path.extname(cfName));
+				if (stem.length >= 6 && !GENERIC_VIDEO_STEMS.has(stem)) {
+					const maxSize = Math.max(cf.sizeBytes, ef.sizeBytes, 1);
+					const diffRatio = Math.abs(cf.sizeBytes - ef.sizeBytes) / maxSize;
+					if (diffRatio <= 0.01) {
+						return 85;
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Exact original folder / file stem name match
+	const candOrig = candidate.originalTitle.trim().toLowerCase();
+	const existOrig = existingMovie.originalTitle.trim().toLowerCase();
+	if (candOrig && candOrig === existOrig) {
+		if (candidate.parsedYear === existingMovie.parsedYear) {
+			return 80;
+		}
+		if (candidate.parsedYear === null || existingMovie.parsedYear === null) {
+			return 70;
+		}
+	}
+
+	// 3. Normalized parsed title + year match
+	const normCand = normalizeMatchText(candidate.parsedTitle);
+	const normExistParsed = normalizeMatchText(existingMovie.parsedTitle);
+	const normExistTitle = normalizeMatchText(existingMovie.title);
+
+	if (normCand.length >= 2 && (normCand === normExistParsed || normCand === normExistTitle)) {
+		if (
+			candidate.parsedYear !== null &&
+			(candidate.parsedYear === existingMovie.parsedYear ||
+				candidate.parsedYear === existingMovie.year)
+		) {
+			return 72;
+		}
+	}
+
+	return 0;
+}
+
+async function anyFileExistsOnDisk(files: Array<{ filePath: string }>): Promise<boolean> {
+	for (const f of files) {
+		try {
+			await fs.access(f.filePath);
+			return true;
+		} catch {
+			// File not present at old path
+		}
+	}
+	return false;
+}
+
+// ============================================================================
 // Live Scan State & Event Stream + Sequential Enrichment Queue
 // ============================================================================
 
@@ -150,6 +285,7 @@ const scanState: ScanProgressState = {
 		discoveredMovies: 0,
 		newPending: 0,
 		updatedExisting: 0,
+		relinkedCount: 0,
 		missingFlagged: 0,
 		enrichedCount: 0
 	},
@@ -274,9 +410,10 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 	}
 
 	await ensureDatabaseReady();
+	const scanProfileId = await getActiveProfileId();
 	const rateState = await isOmdbRateLimitedToday();
 
-	let targetFolders = await db.select().from(folders);
+	let targetFolders = await db.select().from(folders).where(eq(folders.profileId, scanProfileId));
 	if (targetFolderIds && targetFolderIds.length > 0) {
 		const idSet = new Set(targetFolderIds);
 		targetFolders = targetFolders.filter((f) => idSet.has(f.id));
@@ -300,6 +437,7 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 		discoveredMovies: 0,
 		newPending: 0,
 		updatedExisting: 0,
+		relinkedCount: 0,
 		missingFlagged: 0,
 		enrichedCount: 0
 	};
@@ -316,11 +454,13 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 		const newlyCreatedIds: string[] = [];
 
 		try {
-			const folderDiscoveries: Array<{
+			const scannedFolderIds = new Set<string>(targetFolders.map((f) => f.id));
+			const allCandidates: Array<{
 				folderId: string;
 				folderPath: string;
-				candidates: DiscoveredMovieCandidate[];
+				candidate: DiscoveredMovieCandidate;
 			}> = [];
+			const seenMatchKeysInScan = new Set<string>();
 
 			for (const folder of targetFolders) {
 				scanState.currentItem = `Walking: ${folder.path}`;
@@ -329,144 +469,265 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 				try {
 					await fs.access(folder.path);
 				} catch {
-					pushScanLog('error', `Folder unreachable on disk: ${folder.path}`);
+					pushScanLog(
+						'warn',
+						`Folder unreachable on PC / device: ${folder.path} (existing movies will be marked missing unless found in another folder)`
+					);
 					continue;
 				}
 
 				const candidates = await discoverMoviesInDirectory(folder.path, {
 					onLog: (msg) => pushScanLog('warn', msg)
 				});
-				folderDiscoveries.push({
-					folderId: folder.id,
-					folderPath: folder.path,
-					candidates
-				});
+				for (const candidate of candidates) {
+					if (seenMatchKeysInScan.has(candidate.matchKey)) continue;
+					seenMatchKeysInScan.add(candidate.matchKey);
+					allCandidates.push({
+						folderId: folder.id,
+						folderPath: folder.path,
+						candidate
+					});
+				}
 				scanState.summary.foldersScanned += 1;
-				scanState.totalDiscovered += candidates.length;
-				scanState.summary.discoveredMovies += candidates.length;
+				scanState.totalDiscovered = allCandidates.length;
+				scanState.summary.discoveredMovies = allCandidates.length;
 				pushScanLog('info', `Found ${candidates.length} movie candidate(s) in "${folder.name}"`);
-			}
-
-			const total = Math.max(1, scanState.totalDiscovered);
-
-			for (const group of folderDiscoveries) {
-				const existingInFolder = await db
-					.select()
-					.from(movies)
-					.where(eq(movies.folderId, group.folderId));
-				const existingByKey = new Map(existingInFolder.map((m) => [m.matchKey, m]));
-				const seenKeys = new Set<string>();
-
-				for (const candidate of group.candidates) {
-					seenKeys.add(candidate.matchKey);
-					scanState.currentItem = candidate.originalTitle;
-					const existing = existingByKey.get(candidate.matchKey);
-					const now = Date.now();
-
-					if (existing) {
-						// Preserve curated metadata! Only refresh video file list, missing flag, and local folder.jpg presence
-						await db
-							.update(movies)
-							.set({
-								isMissing: false,
-								localFolderPath: candidate.localFolderPath,
-								hasLocalFolderJpg: candidate.localFolderJpgPath !== null,
-								localFolderJpgPath: candidate.localFolderJpgPath,
-								updatedAt: now
-							})
-							.where(eq(movies.id, existing.id));
-
-						await db.delete(movieFiles).where(eq(movieFiles.movieId, existing.id));
-						for (const file of candidate.files) {
-							await db.insert(movieFiles).values({
-								movieId: existing.id,
-								fileName: file.fileName,
-								filePath: file.filePath,
-								extension: file.extension,
-								sizeBytes: file.sizeBytes,
-								partIndex: file.partIndex,
-								isMissing: false,
-								createdAt: now
-							});
-						}
-						scanState.summary.updatedExisting += 1;
-					} else {
-						const newId = crypto.randomUUID();
-						await db.insert(movies).values({
-							id: newId,
-							folderId: group.folderId,
-							status: 'pending',
-							originalTitle: candidate.originalTitle,
-							parsedTitle: candidate.parsedTitle,
-							parsedYear: candidate.parsedYear,
-							title: candidate.parsedTitle,
-							year: candidate.parsedYear,
-							genresJson: '[]',
-							directorsJson: '[]',
-							castJson: '[]',
-							sourceBadge: 'Local',
-							localFolderPath: candidate.localFolderPath,
-							matchKey: candidate.matchKey,
-							isMultiMovieFile: candidate.isMultiMovieFile,
-							hasLocalFolderJpg: candidate.localFolderJpgPath !== null,
-							localFolderJpgPath: candidate.localFolderJpgPath,
-							isMissing: false,
-							enrichmentState: 'pending',
-							createdAt: now,
-							updatedAt: now
-						});
-
-						for (const file of candidate.files) {
-							await db.insert(movieFiles).values({
-								movieId: newId,
-								fileName: file.fileName,
-								filePath: file.filePath,
-								extension: file.extension,
-								sizeBytes: file.sizeBytes,
-								partIndex: file.partIndex,
-								isMissing: false,
-								createdAt: now
-							});
-						}
-
-						newlyCreatedIds.push(newId);
-						scanState.summary.newPending += 1;
-						pushScanLog(
-							'success',
-							`New candidate: ${candidate.parsedTitle}${candidate.parsedYear ? ` (${candidate.parsedYear})` : ''}`
-						);
-					}
-
-					scanState.processedCount += 1;
-					scanState.percent = Math.min(100, Math.round((scanState.processedCount / total) * 100));
-					emitProgress();
-				}
-
-				// Flag missing movies instead of silently deleting curated metadata
-				const missingIds = existingInFolder
-					.filter((m) => !seenKeys.has(m.matchKey) && !m.isMissing)
-					.map((m) => m.id);
-
-				if (missingIds.length > 0) {
-					await db
-						.update(movies)
-						.set({ isMissing: true, updatedAt: Date.now() })
-						.where(inArray(movies.id, missingIds));
-					await db
-						.update(movieFiles)
-						.set({ isMissing: true })
-						.where(inArray(movieFiles.movieId, missingIds));
-					scanState.summary.missingFlagged += missingIds.length;
-					pushScanLog(
-						'warn',
-						`Flagged ${missingIds.length} missing/unavailable movie(s) in "${group.folderPath}"`
-					);
-				}
 
 				await db
 					.update(folders)
 					.set({ lastScannedAt: Date.now() })
-					.where(eq(folders.id, group.folderId));
+					.where(eq(folders.id, folder.id));
+			}
+
+			const total = Math.max(1, allCandidates.length);
+			const allProfileMovies = await db
+				.select()
+				.from(movies)
+				.where(eq(movies.profileId, scanProfileId));
+
+			const profileMovieIds = allProfileMovies.map((m) => m.id);
+			const allProfileFiles =
+				profileMovieIds.length > 0
+					? await db.select().from(movieFiles).where(inArray(movieFiles.movieId, profileMovieIds))
+					: [];
+
+			const filesByMovieId = new Map<string, MovieFileRow[]>();
+			for (const f of allProfileFiles) {
+				const list = filesByMovieId.get(f.movieId) ?? [];
+				list.push(f);
+				filesByMovieId.set(f.movieId, list);
+			}
+
+			const movieByMatchKey = new Map<string, MovieRow>(
+				allProfileMovies.map((m) => [m.matchKey, m])
+			);
+			const matchedMovieIds = new Set<string>();
+			const unmatchedCandidates: typeof allCandidates = [];
+
+			// Pass 1: Match exact locations (matchKey)
+			for (const item of allCandidates) {
+				const existing = movieByMatchKey.get(item.candidate.matchKey);
+				if (!existing) {
+					unmatchedCandidates.push(item);
+					continue;
+				}
+
+				matchedMovieIds.add(existing.id);
+				scanState.currentItem = item.candidate.originalTitle;
+				const now = Date.now();
+
+				await db
+					.update(movies)
+					.set({
+						folderId: item.folderId,
+						isMissing: false,
+						localFolderPath: item.candidate.localFolderPath,
+						hasLocalFolderJpg: item.candidate.localFolderJpgPath !== null,
+						localFolderJpgPath: item.candidate.localFolderJpgPath,
+						updatedAt: now
+					})
+					.where(eq(movies.id, existing.id));
+
+				await db.delete(movieFiles).where(eq(movieFiles.movieId, existing.id));
+				for (const file of item.candidate.files) {
+					await db.insert(movieFiles).values({
+						movieId: existing.id,
+						fileName: file.fileName,
+						filePath: file.filePath,
+						extension: file.extension,
+						sizeBytes: file.sizeBytes,
+						partIndex: file.partIndex,
+						isMissing: false,
+						createdAt: now
+					});
+				}
+
+				scanState.summary.updatedExisting += 1;
+				scanState.processedCount += 1;
+				scanState.percent = Math.min(100, Math.round((scanState.processedCount / total) * 100));
+				emitProgress();
+			}
+
+			// Pass 2: Relink moved / previously missing movies found in a different folder location
+			const trulyNewCandidates: typeof allCandidates = [];
+			for (const item of unmatchedCandidates) {
+				scanState.currentItem = item.candidate.originalTitle;
+
+				let bestMovie: MovieRow | null = null;
+				let bestScore = 0;
+				let bestIsPriority = false;
+
+				for (const m of allProfileMovies) {
+					if (matchedMovieIds.has(m.id)) continue;
+					const mFiles = filesByMovieId.get(m.id) ?? [];
+					const score = scoreRelinkCandidate(item.candidate, m, mFiles);
+					if (score < 65) continue;
+
+					const isPriority = m.isMissing || scannedFolderIds.has(m.folderId);
+					if (score > bestScore || (score === bestScore && isPriority && !bestIsPriority)) {
+						bestMovie = m;
+						bestScore = score;
+						bestIsPriority = isPriority;
+					}
+				}
+
+				let canRelink = bestMovie !== null;
+				if (bestMovie && !bestMovie.isMissing && !scannedFolderIds.has(bestMovie.folderId)) {
+					// Movie belongs to a folder not scanned in this run; only relink if its old files are actually gone
+					const oldFiles = filesByMovieId.get(bestMovie.id) ?? [];
+					const stillExists = await anyFileExistsOnDisk(oldFiles);
+					if (stillExists) {
+						canRelink = false;
+					}
+				}
+
+				if (canRelink && bestMovie) {
+					const now = Date.now();
+					matchedMovieIds.add(bestMovie.id);
+
+					await db
+						.update(movies)
+						.set({
+							folderId: item.folderId,
+							matchKey: item.candidate.matchKey,
+							originalTitle: item.candidate.originalTitle,
+							localFolderPath: item.candidate.localFolderPath,
+							isMultiMovieFile: item.candidate.isMultiMovieFile,
+							hasLocalFolderJpg: item.candidate.localFolderJpgPath !== null,
+							localFolderJpgPath: item.candidate.localFolderJpgPath,
+							isMissing: false,
+							updatedAt: now
+						})
+						.where(eq(movies.id, bestMovie.id));
+
+					await db.delete(movieFiles).where(eq(movieFiles.movieId, bestMovie.id));
+					for (const file of item.candidate.files) {
+						await db.insert(movieFiles).values({
+							movieId: bestMovie.id,
+							fileName: file.fileName,
+							filePath: file.filePath,
+							extension: file.extension,
+							sizeBytes: file.sizeBytes,
+							partIndex: file.partIndex,
+							isMissing: false,
+							createdAt: now
+						});
+					}
+
+					scanState.summary.updatedExisting += 1;
+					scanState.summary.relinkedCount += 1;
+					pushScanLog(
+						'success',
+						`Relinked "${bestMovie.title}" to new location: ${item.candidate.localFolderPath}`
+					);
+
+					scanState.processedCount += 1;
+					scanState.percent = Math.min(100, Math.round((scanState.processedCount / total) * 100));
+					emitProgress();
+				} else {
+					trulyNewCandidates.push(item);
+				}
+			}
+
+			// Pass 3: Insert genuinely new movie candidates
+			for (const item of trulyNewCandidates) {
+				const now = Date.now();
+				const newId = crypto.randomUUID();
+				scanState.currentItem = item.candidate.originalTitle;
+
+				await db.insert(movies).values({
+					id: newId,
+					profileId: scanProfileId,
+					folderId: item.folderId,
+					status: 'pending',
+					originalTitle: item.candidate.originalTitle,
+					parsedTitle: item.candidate.parsedTitle,
+					parsedYear: item.candidate.parsedYear,
+					title: item.candidate.parsedTitle,
+					year: item.candidate.parsedYear,
+					genresJson: '[]',
+					directorsJson: '[]',
+					castJson: '[]',
+					sourceBadge: 'Local',
+					localFolderPath: item.candidate.localFolderPath,
+					matchKey: item.candidate.matchKey,
+					isMultiMovieFile: item.candidate.isMultiMovieFile,
+					hasLocalFolderJpg: item.candidate.localFolderJpgPath !== null,
+					localFolderJpgPath: item.candidate.localFolderJpgPath,
+					isMissing: false,
+					watched: false,
+					watchedAt: null,
+					enrichmentState: 'pending',
+					createdAt: now,
+					updatedAt: now
+				});
+
+				for (const file of item.candidate.files) {
+					await db.insert(movieFiles).values({
+						movieId: newId,
+						fileName: file.fileName,
+						filePath: file.filePath,
+						extension: file.extension,
+						sizeBytes: file.sizeBytes,
+						partIndex: file.partIndex,
+						isMissing: false,
+						createdAt: now
+					});
+				}
+
+				newlyCreatedIds.push(newId);
+				scanState.summary.newPending += 1;
+				pushScanLog(
+					'success',
+					`New candidate: ${item.candidate.parsedTitle}${item.candidate.parsedYear ? ` (${item.candidate.parsedYear})` : ''}`
+				);
+
+				scanState.processedCount += 1;
+				scanState.percent = Math.min(100, Math.round((scanState.processedCount / total) * 100));
+				emitProgress();
+			}
+
+			// Pass 4: Preserve missing movies and mark them missing from PC / device
+			const missingIds = allProfileMovies
+				.filter(
+					(m) => scannedFolderIds.has(m.folderId) && !matchedMovieIds.has(m.id) && !m.isMissing
+				)
+				.map((m) => m.id);
+
+			if (missingIds.length > 0) {
+				await db
+					.update(movies)
+					.set({ isMissing: true, updatedAt: Date.now() })
+					.where(inArray(movies.id, missingIds));
+				await db
+					.update(movieFiles)
+					.set({ isMissing: true })
+					.where(inArray(movieFiles.movieId, missingIds));
+				scanState.summary.missingFlagged += missingIds.length;
+				pushScanLog(
+					'warn',
+					`Marked ${missingIds.length} movie(s) as missing from PC / device (entries preserved).`
+				);
 			}
 
 			scanState.isScanning = false;
@@ -516,7 +777,11 @@ export async function startFetchMissingRatings(): Promise<{
 		};
 	}
 
-	const allMovies = await db.select().from(movies);
+	const activeProfileId = await getActiveProfileId();
+	const allMovies = await db
+		.select()
+		.from(movies)
+		.where(and(eq(movies.profileId, activeProfileId)));
 	const targets = allMovies.filter((m) => m.rating === null);
 	if (targets.length === 0) {
 		return { started: false, count: 0, reason: 'No movies are missing ratings.' };

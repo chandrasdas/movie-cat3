@@ -1,19 +1,24 @@
 import type { PageServerLoad } from './$types';
 import { getFoldersWithCounts, getMoviesByStatus } from '#lib/server/movies';
 import { getSettingsSummary } from '#lib/server/metadata';
+import { getActiveProfile, listProfiles } from '#lib/server/profiles';
 import { getLanAccessInfo, isLocalhostEvent } from '#lib/server/security';
 import { getScanProgressState } from '#lib/server/scanner';
 
 export const load: PageServerLoad = async (event) => {
 	const isHost = isLocalhostEvent(event);
+	const activeProfile = await getActiveProfile();
 	const approvedMovies = await getMoviesByStatus(['approved'], {
 		onlyEnabledFolders: true,
-		includeLocalPaths: isHost
+		includeLocalPaths: isHost,
+		profileId: activeProfile.id
 	});
 
 	if (!isHost) {
 		return {
 			isHost: false,
+			activeProfile,
+			profiles: [],
 			movies: approvedMovies,
 			lanInfo: null,
 			pendingCount: 0,
@@ -24,18 +29,22 @@ export const load: PageServerLoad = async (event) => {
 		};
 	}
 
-	const [queueItems, folders, settings, lanInfo] = await Promise.all([
+	const [queueItems, folders, settings, lanInfo, profileData] = await Promise.all([
 		getMoviesByStatus(['pending', 'queued'], {
 			onlyEnabledFolders: false,
-			includeLocalPaths: true
+			includeLocalPaths: true,
+			profileId: activeProfile.id
 		}),
-		getFoldersWithCounts(),
+		getFoldersWithCounts(activeProfile.id),
 		getSettingsSummary(),
-		getLanAccessInfo(event.url)
+		getLanAccessInfo(event.url),
+		listProfiles()
 	]);
 
 	return {
 		isHost: true,
+		activeProfile,
+		profiles: profileData.profiles,
 		movies: approvedMovies,
 		lanInfo,
 		pendingCount: queueItems.filter((m) => m.status === 'pending').length,

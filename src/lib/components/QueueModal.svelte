@@ -5,11 +5,13 @@
 	import Clock from 'lucide-svelte/icons/clock';
 	import Film from 'lucide-svelte/icons/film';
 	import Folder from 'lucide-svelte/icons/folder';
+	import FolderOpen from 'lucide-svelte/icons/folder-open';
 	import Search from 'lucide-svelte/icons/search';
 	import Star from 'lucide-svelte/icons/star';
 	import Trash2 from 'lucide-svelte/icons/trash-2';
 	import Wrench from 'lucide-svelte/icons/wrench';
 	import X from 'lucide-svelte/icons/x';
+	import { SvelteSet } from 'svelte/reactivity';
 	import type { MovieDto } from '#lib/shared/types';
 	import { formatBytes, truncateSynopsis } from '#lib/shared/types';
 
@@ -32,6 +34,55 @@
 	let activeTab = $state<'pending' | 'queued'>('pending');
 	let busyId = $state<string | null>(null);
 	let bulkBusy = $state(false);
+	let revealFeedback = $state<{ movieId: string; message: string; isError: boolean } | null>(null);
+	let selectedPendingIds = new SvelteSet<string>();
+	let selectedQueuedIds = new SvelteSet<string>();
+
+	let visibleSelectedPendingIds = $derived(
+		pending.filter((m) => selectedPendingIds.has(m.id)).map((m) => m.id)
+	);
+	let visibleSelectedQueuedIds = $derived(
+		queued.filter((m) => selectedQueuedIds.has(m.id)).map((m) => m.id)
+	);
+
+	let allPendingSelected = $derived(
+		pending.length > 0 && visibleSelectedPendingIds.length === pending.length
+	);
+	let allQueuedSelected = $derived(
+		queued.length > 0 && visibleSelectedQueuedIds.length === queued.length
+	);
+
+	function toggleSelectPending(movieId: string) {
+		if (selectedPendingIds.has(movieId)) {
+			selectedPendingIds.delete(movieId);
+		} else {
+			selectedPendingIds.add(movieId);
+		}
+	}
+
+	function toggleSelectAllPending() {
+		if (allPendingSelected) {
+			selectedPendingIds.clear();
+		} else {
+			for (const m of pending) selectedPendingIds.add(m.id);
+		}
+	}
+
+	function toggleSelectQueued(movieId: string) {
+		if (selectedQueuedIds.has(movieId)) {
+			selectedQueuedIds.delete(movieId);
+		} else {
+			selectedQueuedIds.add(movieId);
+		}
+	}
+
+	function toggleSelectAllQueued() {
+		if (allQueuedSelected) {
+			selectedQueuedIds.clear();
+		} else {
+			for (const m of queued) selectedQueuedIds.add(m.id);
+		}
+	}
 
 	async function setMovieStatus(movieId: string, status: 'approved' | 'queued') {
 		busyId = movieId;
@@ -41,6 +92,8 @@
 				headers: { 'Content-Type': 'application/json' },
 				body: JSON.stringify({ status })
 			});
+			selectedPendingIds.delete(movieId);
+			selectedQueuedIds.delete(movieId);
 			await onRefresh();
 		} finally {
 			busyId = null;
@@ -51,24 +104,59 @@
 		busyId = movieId;
 		try {
 			await fetch(`/api/admin/movies/${movieId}`, { method: 'DELETE' });
+			selectedPendingIds.delete(movieId);
+			selectedQueuedIds.delete(movieId);
 			await onRefresh();
 		} finally {
 			busyId = null;
 		}
 	}
 
-	async function runBulk(action: 'accept_all' | 'queue_all') {
+	async function runBulk(
+		action: 'accept_all' | 'queue_all' | 'accept_selected' | 'queue_selected' | 'delete_selected',
+		movieIds?: string[]
+	) {
 		bulkBusy = true;
 		try {
 			await fetch('/api/admin/queue', {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: JSON.stringify({ action })
+				body: JSON.stringify({ action, movieIds })
 			});
+			if (action === 'accept_all' || action === 'queue_all') {
+				selectedPendingIds.clear();
+			} else if (movieIds) {
+				for (const id of movieIds) {
+					selectedPendingIds.delete(id);
+					selectedQueuedIds.delete(id);
+				}
+			}
 			await onRefresh();
 		} finally {
 			bulkBusy = false;
 		}
+	}
+
+	async function revealInExplorer(movieId: string) {
+		revealFeedback = null;
+		try {
+			const res = await fetch(`/api/admin/movies/${movieId}/reveal`, { method: 'POST' });
+			if (res.ok) {
+				revealFeedback = { movieId, message: 'Opened in Explorer', isError: false };
+			} else {
+				const err = (await res.json().catch(() => ({}))) as { message?: string };
+				revealFeedback = {
+					movieId,
+					message: err.message ?? 'Could not open Explorer',
+					isError: true
+				};
+			}
+		} catch {
+			revealFeedback = { movieId, message: 'Failed to reach host server', isError: true };
+		}
+		setTimeout(() => {
+			if (revealFeedback?.movieId === movieId) revealFeedback = null;
+		}, 3000);
 	}
 </script>
 
@@ -140,24 +228,102 @@
 
 				{#if activeTab === 'pending' && pending.length > 0}
 					<div class="flex flex-wrap items-center gap-2">
-						<button
-							type="button"
-							disabled={bulkBusy}
-							onclick={() => runBulk('queue_all')}
-							class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated disabled:opacity-50 dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+						<label
+							class="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
 						>
-							<Clock class="h-3.5 w-3.5" />
-							Send All to Queue
-						</button>
-						<button
-							type="button"
-							disabled={bulkBusy}
-							onclick={() => runBulk('accept_all')}
-							class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
+							<input
+								type="checkbox"
+								checked={allPendingSelected}
+								onchange={toggleSelectAllPending}
+								class="rounded border-lt-border text-lt-accent focus:ring-lt-accent dark:border-dk-border"
+							/>
+							<span>{allPendingSelected ? 'Deselect All' : 'Select All'}</span>
+							{#if visibleSelectedPendingIds.length > 0}
+								<span class="text-lt-muted dark:text-dk-muted">
+									({visibleSelectedPendingIds.length}/{pending.length})
+								</span>
+							{/if}
+						</label>
+
+						{#if visibleSelectedPendingIds.length > 0}
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => runBulk('queue_selected', visibleSelectedPendingIds)}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated disabled:opacity-50 dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+							>
+								<Clock class="h-3.5 w-3.5" />
+								Send Selected to Queue ({visibleSelectedPendingIds.length})
+							</button>
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => runBulk('accept_selected', visibleSelectedPendingIds)}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
+							>
+								<CheckCheck class="h-3.5 w-3.5" />
+								Accept Selected ({visibleSelectedPendingIds.length})
+							</button>
+						{:else}
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => runBulk('queue_all')}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated disabled:opacity-50 dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+							>
+								<Clock class="h-3.5 w-3.5" />
+								Send All to Queue
+							</button>
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => runBulk('accept_all')}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
+							>
+								<CheckCheck class="h-3.5 w-3.5" />
+								Accept All ({pending.length})
+							</button>
+						{/if}
+					</div>
+				{:else if activeTab === 'queued' && queued.length > 0}
+					<div class="flex flex-wrap items-center gap-2">
+						<label
+							class="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
 						>
-							<CheckCheck class="h-3.5 w-3.5" />
-							Accept All ({pending.length})
-						</button>
+							<input
+								type="checkbox"
+								checked={allQueuedSelected}
+								onchange={toggleSelectAllQueued}
+								class="rounded border-lt-border text-lt-accent focus:ring-lt-accent dark:border-dk-border"
+							/>
+							<span>{allQueuedSelected ? 'Deselect All' : 'Select All'}</span>
+							{#if visibleSelectedQueuedIds.length > 0}
+								<span class="text-lt-muted dark:text-dk-muted">
+									({visibleSelectedQueuedIds.length}/{queued.length})
+								</span>
+							{/if}
+						</label>
+
+						{#if visibleSelectedQueuedIds.length > 0}
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => runBulk('delete_selected', visibleSelectedQueuedIds)}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-800 hover:bg-rose-500/25 disabled:opacity-50 dark:text-rose-300"
+							>
+								<Trash2 class="h-3.5 w-3.5" />
+								Remove Selected ({visibleSelectedQueuedIds.length})
+							</button>
+							<button
+								type="button"
+								disabled={bulkBusy}
+								onclick={() => runBulk('accept_selected', visibleSelectedQueuedIds)}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
+							>
+								<CheckCheck class="h-3.5 w-3.5" />
+								Import Selected ({visibleSelectedQueuedIds.length})
+							</button>
+						{/if}
 					</div>
 				{/if}
 			</div>
@@ -172,8 +338,11 @@
 					{:else}
 						<div class="space-y-4">
 							{#each pending as item (item.id)}
+								{@const isSelected = selectedPendingIds.has(item.id)}
 								<div
-									class="overflow-hidden rounded-2xl border border-lt-border bg-lt-inset shadow-sm dark:border-dk-border dark:bg-dk-bg/70"
+									class="overflow-hidden rounded-2xl border bg-lt-inset shadow-sm transition dark:bg-dk-bg/70 {isSelected
+										? 'border-lt-accent ring-1 ring-lt-accent/40 dark:border-dk-accent dark:ring-dk-accent/40'
+										: 'border-lt-border dark:border-dk-border'}"
 								>
 									<!-- Equal-width side-by-side comparison -->
 									<div
@@ -183,11 +352,20 @@
 										<div class="flex flex-col justify-between gap-3 p-4">
 											<div class="space-y-2">
 												<div class="flex items-center justify-between gap-2">
-													<span
-														class="text-xs font-semibold tracking-wider text-lt-muted uppercase dark:text-dk-muted"
-													>
-														Original Local Video
-													</span>
+													<label class="inline-flex cursor-pointer items-center gap-2">
+														<input
+															type="checkbox"
+															checked={isSelected}
+															onchange={() => toggleSelectPending(item.id)}
+															aria-label="Select {item.title}"
+															class="rounded border-lt-border text-lt-accent focus:ring-lt-accent dark:border-dk-border"
+														/>
+														<span
+															class="text-xs font-semibold tracking-wider text-lt-muted uppercase dark:text-dk-muted"
+														>
+															Original Local Video
+														</span>
+													</label>
 													{#if item.hasLocalFolderJpg}
 														<span
 															class="rounded bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-800 dark:text-emerald-300"
@@ -299,37 +477,63 @@
 
 									<!-- Actions Footer -->
 									<div
-										class="flex flex-wrap items-center justify-end gap-2 border-t border-lt-border bg-lt-bg/50 px-4 py-2.5 dark:border-dk-border dark:bg-dk-surface/80"
+										class="flex flex-wrap items-center justify-between gap-2 border-t border-lt-border bg-lt-bg/50 px-4 py-2.5 dark:border-dk-border dark:bg-dk-surface/80"
 									>
-										<button
-											type="button"
-											disabled={busyId === item.id}
-											onclick={() => onOpenFixMatch(item)}
-											class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-										>
-											<Wrench
-												class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
-											/>
-											Fix Match
-										</button>
-										<button
-											type="button"
-											disabled={busyId === item.id}
-											onclick={() => setMovieStatus(item.id, 'queued')}
-											class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
-										>
-											<Clock class="h-3.5 w-3.5 text-sky-700 dark:text-sky-400" />
-											Send to Queue
-										</button>
-										<button
-											type="button"
-											disabled={busyId === item.id}
-											onclick={() => setMovieStatus(item.id, 'approved')}
-											class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
-										>
-											<Check class="h-3.5 w-3.5" />
-											Accept &amp; Import
-										</button>
+										<div class="flex items-center gap-2">
+											{#if item.localFolderPath}
+												<button
+													type="button"
+													disabled={busyId === item.id}
+													onclick={() => revealInExplorer(item.id)}
+													class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+												>
+													<FolderOpen
+														class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+													/>
+													Reveal in Explorer
+												</button>
+											{/if}
+											{#if revealFeedback?.movieId === item.id}
+												<span
+													class="text-xs font-medium {revealFeedback.isError
+														? 'text-rose-700 dark:text-rose-400'
+														: 'text-emerald-700 dark:text-emerald-400'}"
+												>
+													{revealFeedback.message}
+												</span>
+											{/if}
+										</div>
+										<div class="flex flex-wrap items-center gap-2">
+											<button
+												type="button"
+												disabled={busyId === item.id}
+												onclick={() => onOpenFixMatch(item)}
+												class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+											>
+												<Wrench
+													class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+												/>
+												Fix Match
+											</button>
+											<button
+												type="button"
+												disabled={busyId === item.id}
+												onclick={() => setMovieStatus(item.id, 'queued')}
+												class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+											>
+												<Clock class="h-3.5 w-3.5 text-sky-700 dark:text-sky-400" />
+												Send to Queue
+											</button>
+											<button
+												type="button"
+												disabled={busyId === item.id}
+												onclick={() => setMovieStatus(item.id, 'approved')}
+												class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
+											>
+												<Check class="h-3.5 w-3.5" />
+												Accept &amp; Import
+											</button>
+										</div>
 									</div>
 								</div>
 							{/each}
@@ -342,10 +546,20 @@
 				{:else}
 					<div class="space-y-3">
 						{#each queued as item (item.id)}
+							{@const isSelected = selectedQueuedIds.has(item.id)}
 							<div
-								class="flex flex-col justify-between gap-4 rounded-2xl border border-lt-border bg-lt-inset p-4 sm:flex-row sm:items-center dark:border-dk-border dark:bg-dk-bg/70"
+								class="flex flex-col justify-between gap-4 rounded-2xl border bg-lt-inset p-4 transition sm:flex-row sm:items-center dark:bg-dk-bg/70 {isSelected
+									? 'border-lt-accent ring-1 ring-lt-accent/40 dark:border-dk-accent dark:ring-dk-accent/40'
+									: 'border-lt-border dark:border-dk-border'}"
 							>
 								<div class="flex min-w-0 items-center gap-4">
+									<input
+										type="checkbox"
+										checked={isSelected}
+										onchange={() => toggleSelectQueued(item.id)}
+										aria-label="Select {item.title}"
+										class="shrink-0 rounded border-lt-border text-lt-accent focus:ring-lt-accent dark:border-dk-border"
+									/>
 									<div
 										class="poster-aspect w-16 shrink-0 overflow-hidden rounded-lg bg-lt-bg dark:bg-dk-elevated"
 									>
@@ -384,6 +598,28 @@
 								</div>
 
 								<div class="flex flex-wrap items-center gap-2">
+									{#if item.localFolderPath}
+										<button
+											type="button"
+											disabled={busyId === item.id}
+											onclick={() => revealInExplorer(item.id)}
+											class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg px-3 py-1.5 text-xs font-medium text-lt-text hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:hover:bg-dk-border"
+										>
+											<FolderOpen
+												class="h-3.5 w-3.5 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+											/>
+											Reveal in Explorer
+										</button>
+									{/if}
+									{#if revealFeedback?.movieId === item.id}
+										<span
+											class="text-xs font-medium {revealFeedback.isError
+												? 'text-rose-700 dark:text-rose-400'
+												: 'text-emerald-700 dark:text-emerald-400'}"
+										>
+											{revealFeedback.message}
+										</span>
+									{/if}
 									<button
 										type="button"
 										disabled={busyId === item.id}

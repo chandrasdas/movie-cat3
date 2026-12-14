@@ -9,13 +9,14 @@
 	import Upload from 'lucide-svelte/icons/upload';
 	import Wifi from 'lucide-svelte/icons/wifi';
 	import X from 'lucide-svelte/icons/x';
-	import type { SettingsDto } from '#lib/shared/types';
+	import type { ProfileDto, SettingsDto } from '#lib/shared/types';
 	import type { LanAccessInfo } from '#lib/server/security';
 
 	let {
 		open,
 		settings,
 		lanInfo,
+		activeProfile,
 		onClose,
 		onSettingsUpdated,
 		onLibraryRestored
@@ -23,9 +24,13 @@
 		open: boolean;
 		settings: SettingsDto | null;
 		lanInfo: LanAccessInfo | null;
+		activeProfile: ProfileDto | null;
 		onClose: () => void;
 		onSettingsUpdated: () => Promise<void>;
-		onLibraryRestored: () => Promise<void>;
+		onLibraryRestored: (result?: {
+			activeProfile?: ProfileDto;
+			profiles?: ProfileDto[];
+		}) => Promise<void>;
 	} = $props();
 
 	let omdbKeyInput = $state('');
@@ -35,6 +40,12 @@
 	let errorMessage = $state<string | null>(null);
 	let copiedLan = $state(false);
 	let importing = $state(false);
+	let pendingImportJson = $state<string | null>(null);
+	let pendingImportSummary = $state<{
+		profileName: string;
+		moviesCount: number;
+		foldersCount: number;
+	} | null>(null);
 
 	async function saveOmdbKey(e: Event) {
 		e.preventDefault();
@@ -88,35 +99,69 @@
 		}
 	}
 
-	async function handleImportBackup(e: Event) {
-		const input = e.currentTarget as HTMLInputElement;
-		const file = input.files?.[0];
-		if (!file) return;
-
+	async function executeImport(jsonText: string, mode: 'profile' | 'current') {
 		importing = true;
 		statusMessage = null;
 		errorMessage = null;
 		try {
-			const text = await file.text();
-			const res = await fetch('/api/admin/backup', {
+			const res = await fetch(`/api/admin/backup?mode=${mode}`, {
 				method: 'POST',
 				headers: { 'Content-Type': 'application/json' },
-				body: text
+				body: jsonText
 			});
 			const data = (await res.json().catch(() => ({}))) as {
 				foldersImported?: number;
 				moviesImported?: number;
+				profileName?: string;
+				activeProfile?: ProfileDto;
+				profiles?: ProfileDto[];
 				message?: string;
 			};
 			if (!res.ok) {
 				throw new Error(data.message ?? 'Backup import failed.');
 			}
-			statusMessage = `Restored ${data.moviesImported ?? 0} movie(s) and ${data.foldersImported ?? 0} new folder(s).`;
-			await onLibraryRestored();
+			pendingImportJson = null;
+			pendingImportSummary = null;
+			statusMessage = `Restored ${data.moviesImported ?? 0} movie(s) and ${data.foldersImported ?? 0} new folder(s) into "${data.profileName ?? 'profile'}".`;
+			await onLibraryRestored({
+				activeProfile: data.activeProfile,
+				profiles: data.profiles
+			});
 		} catch (err) {
 			errorMessage = err instanceof Error ? err.message : 'Import failed.';
 		} finally {
 			importing = false;
+		}
+	}
+
+	async function handleImportBackup(e: Event) {
+		const input = e.currentTarget as HTMLInputElement;
+		const file = input.files?.[0];
+		if (!file) return;
+
+		statusMessage = null;
+		errorMessage = null;
+		try {
+			const text = await file.text();
+			const parsed = JSON.parse(text) as {
+				version?: number;
+				profile?: { name?: string };
+				movies?: unknown[];
+				folders?: unknown[];
+			};
+			if (parsed?.version === 2 && parsed.profile) {
+				pendingImportJson = text;
+				pendingImportSummary = {
+					profileName: parsed.profile.name || 'Restored Profile',
+					moviesCount: Array.isArray(parsed.movies) ? parsed.movies.length : 0,
+					foldersCount: Array.isArray(parsed.folders) ? parsed.folders.length : 0
+				};
+			} else {
+				await executeImport(text, 'current');
+			}
+		} catch {
+			errorMessage = 'Invalid JSON backup file.';
+		} finally {
 			input.value = '';
 		}
 	}
@@ -312,12 +357,21 @@
 				<section
 					class="space-y-3 rounded-2xl border border-lt-border bg-lt-inset p-4 dark:border-dk-border dark:bg-dk-bg/60"
 				>
-					<h4 class="text-sm font-semibold text-lt-text dark:text-dk-text">
-						Library Backup &amp; Restore
-					</h4>
+					<div class="flex flex-wrap items-center justify-between gap-2">
+						<h4 class="text-sm font-semibold text-lt-text dark:text-dk-text">
+							Profile Library Backup &amp; Restore
+						</h4>
+						{#if activeProfile}
+							<span
+								class="rounded-full bg-lt-bg px-2.5 py-0.5 text-xs font-medium text-lt-text-secondary dark:bg-dk-elevated dark:text-dk-text"
+							>
+								Profile: {activeProfile.name}
+							</span>
+						{/if}
+					</div>
 					<p class="text-xs text-lt-muted dark:text-dk-muted">
-						Export or restore all curated metadata, IMDb ratings, review statuses, and folder
-						mappings as JSON.
+						Export or restore the profile name, picture, theme colors, selected folders, watched
+						statuses, metadata, and settings as JSON.
 					</p>
 					<div class="flex flex-wrap gap-3">
 						<a
@@ -326,14 +380,14 @@
 							class="inline-flex items-center gap-2 rounded-xl bg-lt-bg px-4 py-2 text-xs font-semibold text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
 						>
 							<Download class="h-4 w-4 text-lt-accent-hover dark:text-dk-accent-soft-fg" />
-							Export Library JSON
+							Export Profile Backup JSON
 						</a>
 
 						<label
 							class="inline-flex cursor-pointer items-center gap-2 rounded-xl bg-lt-bg px-4 py-2 text-xs font-semibold text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-border"
 						>
 							<Upload class="h-4 w-4 text-emerald-700 dark:text-emerald-400" />
-							{importing ? 'Importing...' : 'Import Library JSON'}
+							{importing ? 'Importing...' : 'Import / Restore Backup JSON'}
 							<input
 								type="file"
 								accept=".json,application/json"
@@ -343,6 +397,45 @@
 							/>
 						</label>
 					</div>
+
+					{#if pendingImportSummary && pendingImportJson}
+						<div
+							class="space-y-2.5 rounded-xl border border-lt-accent/40 bg-lt-accent-soft/35 p-3 dark:border-dk-accent/40 dark:bg-dk-accent-soft/40"
+						>
+							<p class="text-xs font-semibold text-lt-text dark:text-dk-text">
+								Backup for profile "{pendingImportSummary.profileName}" ({pendingImportSummary.moviesCount}
+								movies, {pendingImportSummary.foldersCount} folders)
+							</p>
+							<div class="flex flex-wrap gap-2">
+								<button
+									type="button"
+									disabled={importing}
+									onclick={() => executeImport(pendingImportJson!, 'profile')}
+									class="rounded-xl bg-lt-accent px-3.5 py-1.5 text-xs font-semibold text-lt-accent-fg hover:bg-lt-accent-hover disabled:opacity-50 dark:bg-dk-accent dark:text-dk-accent-fg"
+								>
+									Restore Profile &amp; Switch
+								</button>
+								<button
+									type="button"
+									disabled={importing}
+									onclick={() => executeImport(pendingImportJson!, 'current')}
+									class="rounded-xl bg-lt-bg px-3.5 py-1.5 text-xs font-medium text-lt-text ring-1 ring-lt-border hover:bg-lt-elevated dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-border"
+								>
+									Merge into Current Profile
+								</button>
+								<button
+									type="button"
+									onclick={() => {
+										pendingImportJson = null;
+										pendingImportSummary = null;
+									}}
+									class="rounded-xl px-2.5 py-1.5 text-xs font-medium text-lt-muted hover:text-lt-text dark:text-dk-muted"
+								>
+									Cancel
+								</button>
+							</div>
+						</div>
+					{/if}
 				</section>
 			</div>
 		</div>

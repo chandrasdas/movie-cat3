@@ -34,6 +34,30 @@ describe('parseTitleAndYear', () => {
 			year: null
 		});
 	});
+
+	it('parses numbered folders, standalone years, and noisy release tags cleanly', () => {
+		expect(parseTitleAndYear('1. X-Men 1080p Hindi')).toEqual({ title: 'X-Men', year: null });
+		expect(
+			parseTitleAndYear(
+				'The Chronicles of Riddick 2004 BRRip 720p [Dual Audio][Eng Hindi]Current_HD'
+			)
+		).toEqual({
+			title: 'The Chronicles of Riddick',
+			year: 2004
+		});
+		expect(parseTitleAndYear('Transporter 3 2008 Hindi aud cam')).toEqual({
+			title: 'Transporter 3',
+			year: 2008
+		});
+		expect(
+			parseTitleAndYear(
+				'The Quiet (2005) UNRATED 720p HDTV-Rip x264 [Dual-Audio] [Hindi-English] Lokioddin (PimpRG)'
+			)
+		).toEqual({
+			title: 'The Quiet',
+			year: 2005
+		});
+	});
 });
 
 describe('detectMultiPart', () => {

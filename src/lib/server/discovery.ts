@@ -23,10 +23,32 @@ const SYSTEM_DIR_NAMES = new Set([
 	'thumbs'
 ]);
 
+const AUXILIARY_DIR_NAMES = new Set([
+	'subs',
+	'subtitles',
+	'subtitle',
+	'sub',
+	'srt',
+	'sample',
+	'samples',
+	'trailer',
+	'trailers',
+	'extras',
+	'extra',
+	'featurettes',
+	'behind the scenes',
+	'deleted scenes',
+	'bonus'
+]);
+
 export function isHiddenOrSystemDirName(name: string): boolean {
 	const lower = name.toLowerCase();
 	if (lower.startsWith('.') || lower.startsWith('$')) return true;
 	return SYSTEM_DIR_NAMES.has(lower);
+}
+
+export function isAuxiliaryMovieSubdirName(name: string): boolean {
+	return AUXILIARY_DIR_NAMES.has(name.trim().toLowerCase());
 }
 
 export function isJunkVideoFilename(fileName: string): boolean {
@@ -104,7 +126,7 @@ export async function discoverMoviesInDirectory(
 		for (const entry of entries) {
 			const fullPath = path.join(currentDir, entry.name);
 			if (entry.isDirectory()) {
-				if (!isHiddenOrSystemDirName(entry.name)) {
+				if (!isHiddenOrSystemDirName(entry.name) && !isAuxiliaryMovieSubdirName(entry.name)) {
 					subdirs.push(fullPath);
 				}
 				continue;
@@ -130,16 +152,22 @@ export async function discoverMoviesInDirectory(
 			}
 		}
 
-		if (directVideoFiles.length === 0) {
+		// Always recurse into movie subdirectories (e.g. mixed folder containing both loose files and movie folders)
+		if (subdirs.length > 0) {
 			subdirs.sort((a, b) => a.localeCompare(b));
 			for (const sub of subdirs) {
 				await walk(sub, depth + 1);
 			}
+		}
+
+		if (directVideoFiles.length === 0) {
 			return;
 		}
 
-		let isSingleMovie = directVideoFiles.length === 1;
-		if (directVideoFiles.length > 1) {
+		// A directory with subdirectories is a mixed/parent container, so loose files inside it
+		// must be parsed individually from their own filenames rather than named after the parent folder.
+		let isSingleMovie = subdirs.length === 0 && directVideoFiles.length === 1;
+		if (subdirs.length === 0 && directVideoFiles.length > 1) {
 			const partInfos = directVideoFiles.map((f) =>
 				detectMultiPart(path.basename(f.fileName, f.extension))
 			);
@@ -162,12 +190,24 @@ export async function discoverMoviesInDirectory(
 		if (isSingleMovie) {
 			const folderName = path.basename(currentDir) || directVideoFiles[0].fileName;
 			const parsed = parseTitleAndYear(folderName);
+			const resolvedTitle = parsed.title;
+			let resolvedYear = parsed.year;
+
+			// If folder name has no year (e.g., "1. X-Men 1080p Hindi"), check the primary video filename for a year
+			if (resolvedYear === null && directVideoFiles.length === 1) {
+				const fileStem = path.basename(directVideoFiles[0].fileName, directVideoFiles[0].extension);
+				const fileParsed = parseTitleAndYear(fileStem);
+				if (fileParsed.year !== null) {
+					resolvedYear = fileParsed.year;
+				}
+			}
+
 			const folderJpgPath = await findFolderJpgPath(currentDir, entries);
 			results.push({
 				matchKey: path.resolve(currentDir).toLowerCase(),
 				originalTitle: folderName,
-				parsedTitle: parsed.title,
-				parsedYear: parsed.year,
+				parsedTitle: resolvedTitle,
+				parsedYear: resolvedYear,
 				localFolderPath: currentDir,
 				isMultiMovieFile: false,
 				localFolderJpgPath: folderJpgPath,

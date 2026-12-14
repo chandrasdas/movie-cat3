@@ -1,5 +1,7 @@
 <script lang="ts">
 	import Check from 'lucide-svelte/icons/check';
+	import CheckCircle2 from 'lucide-svelte/icons/circle-check';
+	import ChevronDown from 'lucide-svelte/icons/chevron-down';
 	import Film from 'lucide-svelte/icons/film';
 	import FolderCog from 'lucide-svelte/icons/folder-cog';
 	import Inbox from 'lucide-svelte/icons/inbox';
@@ -21,16 +23,21 @@
 	import X from 'lucide-svelte/icons/x';
 	import { SvelteMap, SvelteSet } from 'svelte/reactivity';
 	import type { PageData } from './$types';
-	import type {
-		FolderDto,
-		MovieDto,
-		MovieFileDto,
-		ScanProgressState,
-		SettingsDto,
-		SortOption,
-		ViewMode
+	import {
+		formatRuntime,
+		getProfileInitials,
+		truncateSynopsis,
+		type DarkSubTheme,
+		type FolderDto,
+		type LightSubTheme,
+		type MovieDto,
+		type MovieFileDto,
+		type ProfileDto,
+		type ScanProgressState,
+		type SettingsDto,
+		type SortOption,
+		type ViewMode
 	} from '#lib/shared/types';
-	import { formatRuntime, truncateSynopsis } from '#lib/shared/types';
 	import HeroCarousel from '#lib/components/HeroCarousel.svelte';
 	import GenreFilterModal from '#lib/components/GenreFilterModal.svelte';
 	import PeopleFilterModal from '#lib/components/PeopleFilterModal.svelte';
@@ -39,6 +46,7 @@
 	import FixMatchModal from '#lib/components/FixMatchModal.svelte';
 	import QueueModal from '#lib/components/QueueModal.svelte';
 	import FoldersModal from '#lib/components/FoldersModal.svelte';
+	import ProfilesModal from '#lib/components/ProfilesModal.svelte';
 	import SettingsModal from '#lib/components/SettingsModal.svelte';
 
 	type OverlayName =
@@ -46,6 +54,7 @@
 		| 'player'
 		| 'queue'
 		| 'folders'
+		| 'profiles'
 		| 'settings'
 		| 'genre'
 		| 'people'
@@ -55,6 +64,8 @@
 	let { data }: { data: PageData } = $props();
 
 	let isHost = $derived(data.isHost);
+	let activeProfile = $state<ProfileDto | null>(null);
+	let profiles = $state<ProfileDto[]>([]);
 	let movies = $state<MovieDto[]>([]);
 	let folders = $state<FolderDto[]>([]);
 	let settings = $state<SettingsDto | null>(null);
@@ -67,6 +78,8 @@
 	let queuedCount = $state(0);
 
 	$effect(() => {
+		activeProfile = data.activeProfile;
+		profiles = data.profiles;
 		movies = data.movies;
 		folders = data.folders;
 		settings = data.settings;
@@ -85,8 +98,7 @@
 	let selectedYear = $state<string>('');
 	let selectedLanguage = $state<string>('');
 	let minRating = $state<string>('');
-	type LightSubTheme = 'stone' | 'mist' | 'rose' | 'lavender';
-	type DarkSubTheme = 'obsidian' | 'nordic' | 'crimson' | 'midnight';
+	let selectedWatched = $state<'all' | 'watched' | 'unwatched'>('all');
 
 	const LIGHT_SUBTHEMES: ReadonlyArray<{
 		id: LightSubTheme;
@@ -129,6 +141,9 @@
 	let darkSubTheme = $state<DarkSubTheme>('obsidian');
 	let themeMenuOpen = $state(false);
 	let themeMenuContainer = $state<HTMLDivElement | null>(null);
+	let profileMenuOpen = $state(false);
+	let profileMenuContainer = $state<HTMLDivElement | null>(null);
+	let profileSwitchError = $state<string | null>(null);
 	let prefsLoaded = $state(false);
 
 	const activeLightSubTheme = $derived(
@@ -171,34 +186,79 @@
 		localStorage.setItem('moviecat_dark_theme', subDark);
 	}
 
+	async function persistActiveProfilePrefs(
+		patch: Partial<
+			Pick<ProfileDto, 'themeMode' | 'lightTheme' | 'darkTheme' | 'sortBy' | 'viewMode'>
+		>
+	) {
+		if (!isHost || !activeProfile) return;
+		activeProfile = { ...activeProfile, ...patch };
+		profiles = profiles.map((p) => (p.id === activeProfile!.id ? { ...p, ...patch } : p));
+		try {
+			await fetch(`/api/admin/profiles/${activeProfile.id}`, {
+				method: 'PATCH',
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify(patch)
+			});
+		} catch {
+			// Ignore transient save error
+		}
+	}
+
+	function applyProfilePreferences(profile: ProfileDto) {
+		applyTheme(profile.themeMode, profile.lightTheme, profile.darkTheme);
+		sortBy = profile.sortBy;
+		viewMode = profile.viewMode;
+		if (typeof window !== 'undefined') {
+			localStorage.setItem('moviecat_sort', profile.sortBy);
+			localStorage.setItem('moviecat_view', profile.viewMode);
+		}
+	}
+
 	function selectLightSubTheme(next: LightSubTheme) {
 		applyTheme('light', next, darkSubTheme);
 		themeMenuOpen = false;
+		void persistActiveProfilePrefs({ themeMode: 'light', lightTheme: next });
 	}
 
 	function selectDarkSubTheme(next: DarkSubTheme) {
 		applyTheme('dark', lightSubTheme, next);
 		themeMenuOpen = false;
+		void persistActiveProfilePrefs({ themeMode: 'dark', darkTheme: next });
 	}
 
 	function toggleTheme() {
 		themeMenuOpen = false;
-		applyTheme(theme === 'light' ? 'dark' : 'light', lightSubTheme, darkSubTheme);
+		const nextMode = theme === 'light' ? 'dark' : 'light';
+		applyTheme(nextMode, lightSubTheme, darkSubTheme);
+		void persistActiveProfilePrefs({ themeMode: nextMode });
 	}
 
 	$effect(() => {
-		if (!themeMenuOpen || typeof window === 'undefined') return;
+		if ((!themeMenuOpen && !profileMenuOpen) || typeof window === 'undefined') return;
 		function handlePointerDown(event: MouseEvent) {
 			if (
+				themeMenuOpen &&
 				themeMenuContainer &&
 				event.target instanceof Node &&
 				!themeMenuContainer.contains(event.target)
 			) {
 				themeMenuOpen = false;
 			}
+			if (
+				profileMenuOpen &&
+				profileMenuContainer &&
+				event.target instanceof Node &&
+				!profileMenuContainer.contains(event.target)
+			) {
+				profileMenuOpen = false;
+			}
 		}
 		function handleKeyDown(event: KeyboardEvent) {
-			if (event.key === 'Escape') themeMenuOpen = false;
+			if (event.key === 'Escape') {
+				themeMenuOpen = false;
+				profileMenuOpen = false;
+			}
 		}
 		window.addEventListener('mousedown', handlePointerDown);
 		window.addEventListener('keydown', handleKeyDown);
@@ -208,10 +268,14 @@
 		};
 	});
 
-	// Load persisted sort, view mode & theme
+	// Load persisted sort, view mode & theme (synced with active profile on host)
 	$effect(() => {
 		if (typeof window === 'undefined' || prefsLoaded) return;
 		prefsLoaded = true;
+		if (data.activeProfile) {
+			applyProfilePreferences(data.activeProfile);
+			return;
+		}
 		const savedTheme = localStorage.getItem('moviecat_theme');
 		const savedLightSub = localStorage.getItem('moviecat_light_theme');
 		const savedDarkSub = localStorage.getItem('moviecat_dark_theme');
@@ -312,12 +376,16 @@
 		const res = await fetch('/api/library');
 		if (!res.ok) return;
 		const payload = (await res.json()) as {
+			activeProfile?: ProfileDto;
+			profiles?: ProfileDto[];
 			movies: MovieDto[];
 			pendingCount: number;
 			queuedCount: number;
 			lanInfo: typeof lanInfo;
 		};
 		movies = payload.movies;
+		if (payload.activeProfile) activeProfile = payload.activeProfile;
+		if (payload.profiles) profiles = payload.profiles;
 		if (isHost) {
 			pendingCount = payload.pendingCount;
 			queuedCount = payload.queuedCount;
@@ -327,6 +395,84 @@
 			const updated = movies.find((m) => m.id === activeMovie!.id);
 			if (updated) activeMovie = updated;
 		}
+	}
+
+	async function refreshProfiles() {
+		if (!isHost) return;
+		const res = await fetch('/api/admin/profiles');
+		if (res.ok) {
+			const payload = (await res.json()) as {
+				profiles: ProfileDto[];
+				activeProfileId: string;
+			};
+			profiles = payload.profiles;
+			activeProfile =
+				payload.profiles.find((p) => p.id === payload.activeProfileId) ??
+				payload.profiles[0] ??
+				null;
+		}
+	}
+
+	async function switchProfile(profileId: string) {
+		if (!isHost || profileId === activeProfile?.id) {
+			profileMenuOpen = false;
+			return;
+		}
+		profileSwitchError = null;
+		const res = await fetch('/api/admin/profiles/switch', {
+			method: 'POST',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ profileId })
+		});
+		const payload = (await res.json().catch(() => ({}))) as {
+			activeProfile?: ProfileDto;
+			profiles?: ProfileDto[];
+			message?: string;
+		};
+		if (!res.ok || !payload.activeProfile) {
+			profileSwitchError = payload.message ?? 'Could not switch profile.';
+			return;
+		}
+
+		profileMenuOpen = false;
+		activeProfile = payload.activeProfile;
+		if (payload.profiles) profiles = payload.profiles;
+		applyProfilePreferences(payload.activeProfile);
+		activeMovie = null;
+		fixMatchMovie = null;
+		resetAllFilters();
+		await Promise.all([refreshLibrary(), refreshFolders(), refreshQueue(), refreshSettings()]);
+	}
+
+	async function toggleMovieWatched(movie: MovieDto) {
+		if (!isHost) return;
+		const res = await fetch(`/api/admin/movies/${movie.id}`, {
+			method: 'PATCH',
+			headers: { 'Content-Type': 'application/json' },
+			body: JSON.stringify({ watched: !movie.watched })
+		});
+		if (!res.ok) return;
+		const payload = (await res.json()) as { movie: MovieDto };
+		const updated = payload.movie;
+		movies = movies.map((m) => (m.id === updated.id ? updated : m));
+		if (activeMovie?.id === updated.id) {
+			activeMovie = updated;
+		}
+	}
+
+	async function deleteMovie(movie: MovieDto) {
+		if (!isHost) return;
+		const res = await fetch(`/api/admin/movies/${movie.id}`, { method: 'DELETE' });
+		if (!res.ok) {
+			const err = (await res.json().catch(() => ({}))) as { message?: string };
+			throw new Error(err.message ?? 'Could not remove movie from library.');
+		}
+		movies = movies.filter((m) => m.id !== movie.id);
+		if (activeMovie?.id === movie.id) {
+			activeMovie = null;
+			closeTopOverlay('detail');
+		}
+		await Promise.all([refreshFolders(), refreshProfiles(), refreshSettings()]);
 	}
 
 	async function refreshFolders() {
@@ -386,6 +532,12 @@
 	async function openSettingsModal() {
 		await refreshSettings();
 		pushOverlay('settings');
+	}
+
+	async function openProfilesModal() {
+		profileMenuOpen = false;
+		await refreshProfiles();
+		pushOverlay('profiles');
 	}
 
 	function openDetail(movie: MovieDto) {
@@ -510,6 +662,8 @@
 			if (yearNum !== null && m.year !== yearNum) return false;
 			if (selectedLanguage && m.language !== selectedLanguage) return false;
 			if (minRatingNum !== null && (m.rating === null || m.rating < minRatingNum)) return false;
+			if (selectedWatched === 'watched' && !m.watched) return false;
+			if (selectedWatched === 'unwatched' && m.watched) return false;
 
 			return true;
 		});
@@ -562,7 +716,8 @@
 			selectedCast.length > 0 ||
 			selectedYear !== '' ||
 			selectedLanguage !== '' ||
-			minRating !== ''
+			minRating !== '' ||
+			selectedWatched !== 'all'
 	);
 
 	function resetAllFilters() {
@@ -573,6 +728,7 @@
 		selectedYear = '';
 		selectedLanguage = '';
 		minRating = '';
+		selectedWatched = 'all';
 	}
 
 	let totalQueueBadge = $derived(pendingCount + queuedCount);
@@ -628,6 +784,109 @@
 
 			<!-- Header Right Actions (Combined Theme + Color Control for all devices + Admin Controls on localhost only) -->
 			<div class="order-2 flex flex-wrap items-center gap-1.5 sm:order-3 sm:gap-2">
+				{#if isHost && activeProfile}
+					<!-- Profile Switcher -->
+					<div class="relative" bind:this={profileMenuContainer}>
+						<button
+							type="button"
+							onclick={() => {
+								profileSwitchError = null;
+								profileMenuOpen = !profileMenuOpen;
+							}}
+							aria-haspopup="menu"
+							aria-expanded={profileMenuOpen}
+							title="Active profile: {activeProfile.name}"
+							class="inline-flex items-center gap-1.5 rounded-xl bg-lt-bg/80 py-1.5 pr-2.5 pl-1.5 text-xs font-medium text-lt-text ring-1 ring-lt-border transition hover:bg-lt-elevated dark:bg-dk-surface dark:text-dk-text dark:ring-dk-border dark:hover:bg-dk-elevated"
+						>
+							<span
+								class="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-lt-accent text-xs font-bold text-lt-accent-fg dark:bg-dk-accent dark:text-dk-accent-fg"
+							>
+								{#if activeProfile.avatarDataUrl}
+									<img
+										src={activeProfile.avatarDataUrl}
+										alt={activeProfile.name}
+										class="h-full w-full object-cover"
+									/>
+								{:else}
+									<span>{getProfileInitials(activeProfile.name)}</span>
+								{/if}
+							</span>
+							<span class="hidden max-w-28 truncate sm:inline">{activeProfile.name}</span>
+							<ChevronDown class="h-3.5 w-3.5 text-lt-muted dark:text-dk-muted" />
+						</button>
+
+						{#if profileMenuOpen}
+							<div
+								role="menu"
+								aria-label="Switch profile"
+								class="absolute top-full right-0 z-50 mt-2 w-60 rounded-xl border border-lt-border bg-lt-surface p-1.5 shadow-2xl dark:border-dk-border dark:bg-dk-surface"
+							>
+								<div class="px-2.5 py-1.5 text-xs font-semibold text-lt-muted dark:text-dk-muted">
+									Switch Profile
+								</div>
+								{#if profileSwitchError}
+									<p
+										class="mx-2 mb-1.5 rounded-lg bg-rose-500/15 px-2.5 py-1.5 text-xs text-rose-800 dark:text-rose-300"
+									>
+										{profileSwitchError}
+									</p>
+								{/if}
+								<div class="max-h-60 space-y-0.5 overflow-y-auto">
+									{#each profiles as prof (prof.id)}
+										{@const isCurrent = prof.id === activeProfile.id}
+										<button
+											type="button"
+											role="menuitemradio"
+											aria-checked={isCurrent}
+											disabled={Boolean(scanState?.isScanning || scanState?.isEnriching)}
+											onclick={() => switchProfile(prof.id)}
+											class="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-medium transition disabled:opacity-50 {isCurrent
+												? 'bg-lt-elevated text-lt-text ring-1 ring-lt-accent dark:bg-dk-elevated dark:text-dk-text dark:ring-dk-accent'
+												: 'text-lt-text-secondary hover:bg-lt-bg hover:text-lt-text dark:text-dk-text dark:hover:bg-dk-elevated/70'}"
+										>
+											<span class="flex min-w-0 items-center gap-2">
+												<span
+													class="flex h-6 w-6 shrink-0 items-center justify-center overflow-hidden rounded-full bg-lt-accent text-xs font-bold text-lt-accent-fg dark:bg-dk-accent dark:text-dk-accent-fg"
+												>
+													{#if prof.avatarDataUrl}
+														<img
+															src={prof.avatarDataUrl}
+															alt={prof.name}
+															class="h-full w-full object-cover"
+														/>
+													{:else}
+														<span>{getProfileInitials(prof.name)}</span>
+													{/if}
+												</span>
+												<span class="truncate">{prof.name}</span>
+											</span>
+											{#if isCurrent}
+												<Check
+													class="h-3.5 w-3.5 shrink-0 text-lt-accent-hover dark:text-dk-accent-soft-fg"
+												/>
+											{:else}
+												<span class="shrink-0 text-xs text-lt-muted dark:text-dk-muted">
+													{prof.movieCount}
+												</span>
+											{/if}
+										</button>
+									{/each}
+								</div>
+								<div class="mt-1.5 border-t border-lt-border pt-1.5 dark:border-dk-border">
+									<button
+										type="button"
+										onclick={openProfilesModal}
+										class="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-xs font-semibold text-lt-accent-soft-fg hover:bg-lt-bg dark:text-dk-accent-soft-fg dark:hover:bg-dk-elevated"
+									>
+										<Users class="h-3.5 w-3.5" />
+										Manage Profiles &amp; Themes...
+									</button>
+								</div>
+							</div>
+						{/if}
+					</div>
+				{/if}
+
 				<div
 					class="relative inline-flex items-center rounded-xl bg-lt-bg/80 ring-1 ring-lt-border dark:bg-dk-surface dark:ring-dk-border"
 					bind:this={themeMenuContainer}
@@ -909,6 +1168,17 @@
 						<option value="6">6.0+ Rating</option>
 					</select>
 
+					<!-- Watched Status Dropdown -->
+					<select
+						aria-label="Filter by watched status"
+						bind:value={selectedWatched}
+						class="rounded-xl border-lt-border bg-lt-surface py-2 pr-8 pl-3 text-xs font-medium text-lt-text focus:border-lt-accent focus:ring-lt-accent dark:border-dk-border dark:bg-dk-surface dark:text-dk-text dark:focus:border-dk-accent dark:focus:ring-dk-accent"
+					>
+						<option value="all">All Watch Status</option>
+						<option value="watched">Watched</option>
+						<option value="unwatched">Unwatched</option>
+					</select>
+
 					{#if hasActiveFilters}
 						<button
 							type="button"
@@ -926,6 +1196,7 @@
 					<select
 						aria-label="Sort movies"
 						bind:value={sortBy}
+						onchange={() => void persistActiveProfilePrefs({ sortBy })}
 						class="rounded-xl border-lt-border bg-lt-surface py-2 pr-8 pl-3 text-xs font-medium text-lt-text focus:border-lt-accent focus:ring-lt-accent dark:border-dk-border dark:bg-dk-surface dark:text-dk-text dark:focus:border-dk-accent dark:focus:ring-dk-accent"
 					>
 						<option value="recent">Recently Added</option>
@@ -940,7 +1211,10 @@
 					>
 						<button
 							type="button"
-							onclick={() => (viewMode = 'grid')}
+							onclick={() => {
+								viewMode = 'grid';
+								void persistActiveProfilePrefs({ viewMode: 'grid' });
+							}}
 							aria-label="Grid view"
 							class="rounded-lg p-1.5 transition {viewMode === 'grid'
 								? 'bg-lt-accent text-lt-accent-fg dark:bg-dk-accent dark:text-dk-accent-fg'
@@ -950,7 +1224,10 @@
 						</button>
 						<button
 							type="button"
-							onclick={() => (viewMode = 'list')}
+							onclick={() => {
+								viewMode = 'list';
+								void persistActiveProfilePrefs({ viewMode: 'list' });
+							}}
 							aria-label="List view"
 							class="rounded-lg p-1.5 transition {viewMode === 'list'
 								? 'bg-lt-accent text-lt-accent-fg dark:bg-dk-accent dark:text-dk-accent-fg'
@@ -1123,9 +1400,20 @@
 
 											{#if movie.isMissing}
 												<span
+													title="Missing from PC / Device"
 													class="absolute top-2 right-2 rounded-lg bg-rose-600/90 px-2 py-0.5 text-xs font-semibold text-white"
 												>
 													Missing
+												</span>
+											{/if}
+
+											{#if movie.watched}
+												<span
+													title="Watched"
+													class="absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-lg bg-emerald-700/90 px-2 py-0.5 text-xs font-semibold text-white backdrop-blur"
+												>
+													<CheckCircle2 class="h-3 w-3" />
+													Watched
 												</span>
 											{/if}
 										</button>
@@ -1215,11 +1503,19 @@
 														{movie.rating.toFixed(1)}
 													</span>
 												{/if}
+												{#if movie.watched}
+													<span
+														class="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-300"
+													>
+														<CheckCircle2 class="h-3 w-3" />
+														Watched
+													</span>
+												{/if}
 												{#if movie.isMissing}
 													<span
 														class="rounded bg-rose-500/15 px-2 py-0.5 text-xs text-rose-800 dark:bg-rose-500/20 dark:text-rose-300"
 													>
-														Missing / Unavailable
+														Missing from PC / Device
 													</span>
 												{/if}
 											</div>
@@ -1302,9 +1598,20 @@
 
 							{#if movie.isMissing}
 								<span
+									title="Missing from PC / Device"
 									class="absolute top-2 right-2 rounded-lg bg-rose-600/90 px-2 py-0.5 text-xs font-semibold text-white"
 								>
 									Missing
+								</span>
+							{/if}
+
+							{#if movie.watched}
+								<span
+									title="Watched"
+									class="absolute bottom-2 left-2 inline-flex items-center gap-1 rounded-lg bg-emerald-700/90 px-2 py-0.5 text-xs font-semibold text-white backdrop-blur"
+								>
+									<CheckCircle2 class="h-3 w-3" />
+									Watched
 								</span>
 							{/if}
 						</button>
@@ -1393,11 +1700,19 @@
 										{movie.rating.toFixed(1)}
 									</span>
 								{/if}
+								{#if movie.watched}
+									<span
+										class="inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-xs font-medium text-emerald-900 dark:bg-emerald-500/20 dark:text-emerald-300"
+									>
+										<CheckCircle2 class="h-3 w-3" />
+										Watched
+									</span>
+								{/if}
 								{#if movie.isMissing}
 									<span
 										class="rounded bg-rose-500/15 px-2 py-0.5 text-xs text-rose-800 dark:bg-rose-500/20 dark:text-rose-300"
 									>
-										Missing / Unavailable
+										Missing from PC / Device
 									</span>
 								{/if}
 							</div>
@@ -1477,6 +1792,15 @@
 		closeTopOverlay('detail');
 	}}
 	onOpenEdit={(m: MovieDto) => openFixMatch(m)}
+	onToggleWatched={toggleMovieWatched}
+	onDeleteMovie={deleteMovie}
+	onMovieUpdated={async (updated: MovieDto) => {
+		movies = movies.map((m) => (m.id === updated.id ? updated : m));
+		if (activeMovie?.id === updated.id) {
+			activeMovie = updated;
+		}
+		await refreshFolders();
+	}}
 />
 
 <VideoPlayerModal
@@ -1519,16 +1843,57 @@
 		}}
 	/>
 
+	<ProfilesModal
+		open={overlayStack.includes('profiles')}
+		{profiles}
+		activeProfileId={activeProfile?.id ?? ''}
+		scanActive={Boolean(scanState?.isScanning || scanState?.isEnriching)}
+		onClose={() => closeTopOverlay('profiles')}
+		onSwitchProfile={switchProfile}
+		onProfilesChanged={async (nextProfiles: ProfileDto[], nextActive?: ProfileDto) => {
+			profiles = nextProfiles;
+			if (nextActive) {
+				const switched = nextActive.id !== activeProfile?.id;
+				activeProfile = nextActive;
+				applyProfilePreferences(nextActive);
+				if (switched) {
+					activeMovie = null;
+					fixMatchMovie = null;
+					resetAllFilters();
+				}
+			}
+			await Promise.all([refreshLibrary(), refreshFolders(), refreshQueue(), refreshSettings()]);
+		}}
+		onRestored={async (result: { activeProfile?: ProfileDto; profiles?: ProfileDto[] }) => {
+			if (result.profiles) profiles = result.profiles;
+			if (result.activeProfile) {
+				activeProfile = result.activeProfile;
+				applyProfilePreferences(result.activeProfile);
+				activeMovie = null;
+				fixMatchMovie = null;
+				resetAllFilters();
+			}
+			await Promise.all([refreshLibrary(), refreshFolders(), refreshQueue(), refreshSettings()]);
+		}}
+	/>
+
 	<SettingsModal
 		open={overlayStack.includes('settings')}
 		{settings}
 		{lanInfo}
+		{activeProfile}
 		onClose={() => closeTopOverlay('settings')}
 		onSettingsUpdated={refreshSettings}
-		onLibraryRestored={async () => {
-			await refreshFolders();
-			await refreshQueue();
-			await refreshSettings();
+		onLibraryRestored={async (result?: { activeProfile?: ProfileDto; profiles?: ProfileDto[] }) => {
+			if (result?.profiles) profiles = result.profiles;
+			if (result?.activeProfile) {
+				activeProfile = result.activeProfile;
+				applyProfilePreferences(result.activeProfile);
+				activeMovie = null;
+				fixMatchMovie = null;
+				resetAllFilters();
+			}
+			await Promise.all([refreshFolders(), refreshQueue(), refreshSettings()]);
 		}}
 	/>
 

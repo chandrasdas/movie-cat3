@@ -1,11 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { eq } from 'drizzle-orm';
+import { and, eq } from 'drizzle-orm';
 import { json } from '@sveltejs/kit';
 import type { RequestHandler } from './$types';
 import { db, ensureDatabaseReady } from '#lib/server/db';
 import { folders } from '#lib/server/db/schema';
 import { getFoldersWithCounts } from '#lib/server/movies';
+import { getActiveProfileId } from '#lib/server/profiles';
 import { forbidIfRemote } from '#lib/server/security';
 
 export const GET: RequestHandler = async (event) => {
@@ -43,7 +44,11 @@ export const POST: RequestHandler = async (event) => {
 		);
 	}
 
-	const existing = await db.select().from(folders).where(eq(folders.path, resolved));
+	const activeProfileId = await getActiveProfileId();
+	const existing = await db
+		.select()
+		.from(folders)
+		.where(and(eq(folders.profileId, activeProfileId), eq(folders.path, resolved)));
 	if (existing[0]) {
 		return json({ message: 'This folder is already added to Library Sources.' }, { status: 409 });
 	}
@@ -52,6 +57,7 @@ export const POST: RequestHandler = async (event) => {
 	const newId = crypto.randomUUID();
 	await db.insert(folders).values({
 		id: newId,
+		profileId: activeProfileId,
 		name,
 		path: resolved,
 		enabled: true,

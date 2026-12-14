@@ -457,6 +457,11 @@
 								<p class="mt-0.5 text-base font-bold text-emerald-800 dark:text-emerald-300">
 									{scanState.summary.updatedExisting}
 								</p>
+								{#if scanState.summary.relinkedCount > 0}
+									<p class="text-xs text-emerald-700 dark:text-emerald-400">
+										{scanState.summary.relinkedCount} relinked
+									</p>
+								{/if}
 							</div>
 							<div class="rounded-xl bg-lt-bg/70 p-2.5 dark:bg-dk-surface">
 								<p class="text-lt-muted dark:text-dk-muted">Missing</p>

@@ -10,7 +10,7 @@ export interface MultiPartInfo {
 }
 
 const JUNK_TAGS_PATTERN =
-	/\b(2160p|1080p|720p|480p|360p|4k|8k|uhd|hdr10\+?|hdr|dv|dolby\s*vision|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdrip|hdtv|dvdrip|dvdscr|cam|ts|tc|remux|proper|repack|extended|unrated|theatrical|directors?\s*cut|ultimate\s*edition|imax|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|aac|ac3|eac3|dts(?:-hd)?|truehd|atmos|flac|mp3|10bit|8bit|5\.1|7\.1|2\.0|yify|yts|rarbg|sparks|geckos|fgt|evo|amiable|ntb|playnow|nf|amzn|dsnp|hmax|atvp|dual\s*audio|multi|subbed|dubbed|hc|eng|hindi|ita|spa|fre)\b/gi;
+	/\b(2160p|1080p|720p|480p|360p|4k|8k|uhd|hdr10\+?|hdr|dv|dolby\s*vision|bluray|blu-ray|bdrip|brrip|web-dl|webdl|webrip|web|hdrip|hdtv(?:[\s._-]*rip)?|dvdrip|dvdscr|cam|aud(?:[\s._-]*cam)?|ts|tc|remux|proper|repack|extended|unrated|theatrical|directors?\s*cut|ultimate\s*edition|imax|x264|x265|h\.?264|h\.?265|hevc|av1|xvid|divx|aac|ac3|eac3|dts(?:-hd)?|truehd|atmos|flac|mp3|10bit|8bit|5\.1|7\.1|2\.0|yify|yts|rarbg|sparks|geckos|fgt|evo|amiable|ntb|playnow|nf|amzn|dsnp|hmax|atvp|dual[\s._-]*audio|multi|subbed|dubbed|hc|eng|hindi|ita|spa|fre)\b/gi;
 
 const PART_SUFFIX_PATTERN =
 	/(?:^|[\s._-])(?:cd|disc|disk|dvd|part|pt)[\s._-]*0*(\d+)(?=[\s._-]*$)/i;
@@ -22,9 +22,11 @@ function isValidMovieYear(year: number): boolean {
 
 function cleanTitleText(raw: string): string {
 	return raw
+		.replace(/^\s*\d{1,3}[.)]\s+/, '')
 		.replace(/[._]+/g, ' ')
 		.replace(JUNK_TAGS_PATTERN, ' ')
 		.replace(/\[[^\]]*\]/g, ' ')
+		.replace(/\{[^}]*\}/g, ' ')
 		.replace(/\(\s*\)/g, ' ')
 		.replace(/[\s\-–—:]+$/g, '')
 		.replace(/^[\s\-–—:]+/g, '')

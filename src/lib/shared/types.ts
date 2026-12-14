@@ -2,6 +2,35 @@ export type MovieStatus = 'pending' | 'queued' | 'approved';
 export type EnrichmentState = 'pending' | 'done' | 'omdb_pending' | 'failed';
 export type SortOption = 'recent' | 'year_desc' | 'year_asc' | 'title_asc' | 'rating_desc';
 export type ViewMode = 'grid' | 'list';
+export type ThemeMode = 'light' | 'dark';
+export type LightSubTheme = 'stone' | 'mist' | 'rose' | 'lavender';
+export type DarkSubTheme = 'obsidian' | 'nordic' | 'crimson' | 'midnight';
+
+export interface ProfileDto {
+	id: string;
+	name: string;
+	avatarDataUrl: string | null;
+	themeMode: ThemeMode;
+	lightTheme: LightSubTheme;
+	darkTheme: DarkSubTheme;
+	sortBy: SortOption;
+	viewMode: ViewMode;
+	omdbApiKeyConfigured: boolean;
+	movieCount: number;
+	folderCount: number;
+	createdAt: number;
+	updatedAt: number;
+}
+
+export function getProfileInitials(name: string): string {
+	const cleaned = name.trim();
+	if (!cleaned) return 'P';
+	const words = cleaned.split(/\s+/).filter(Boolean);
+	if (words.length >= 2) {
+		return `${words[0][0] ?? ''}${words[1][0] ?? ''}`.toUpperCase();
+	}
+	return cleaned.slice(0, 2).toUpperCase();
+}
 
 export interface MovieFileDto {
 	id: string;
@@ -46,6 +75,8 @@ export interface MovieDto {
 	backdropUrl: string | null;
 	trailerUrl: string | null;
 	isMissing: boolean;
+	watched: boolean;
+	watchedAt: number | null;
 	enrichmentState: EnrichmentState;
 	enrichmentError: string | null;
 	approvedAt: number | null;
@@ -86,6 +117,7 @@ export interface ScanProgressState {
 		discoveredMovies: number;
 		newPending: number;
 		updatedExisting: number;
+		relinkedCount: number;
 		missingFlagged: number;
 		enrichedCount: number;
 	};
