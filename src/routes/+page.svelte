@@ -342,33 +342,76 @@
 		return () => window.removeEventListener('popstate', onPopState);
 	});
 
+	function applyScanState(next: ScanProgressState) {
+		if (
+			scanState &&
+			typeof next.seq === 'number' &&
+			typeof scanState.seq === 'number' &&
+			next.seq < scanState.seq
+		) {
+			return;
+		}
+		const wasActive = Boolean(scanState?.isScanning || scanState?.isEnriching);
+		const prevEnriched = scanState?.enrichmentProcessed ?? 0;
+		const nowActive = Boolean(next.isScanning || next.isEnriching);
+		scanState = next;
+
+		if (wasActive && !nowActive) {
+			void refreshLibrary();
+			void refreshQueue();
+			void refreshFolders();
+			void refreshSettings();
+		} else if (
+			nowActive &&
+			next.enrichmentProcessed > 0 &&
+			next.enrichmentProcessed !== prevEnriched
+		) {
+			void refreshQueue();
+		}
+	}
+
 	// Host SSE stream for live scan / enrichment progress
 	$effect(() => {
 		if (!isHost || typeof window === 'undefined') return;
 		const es = new EventSource('/api/admin/scan/stream');
-		let prevActive = false;
 
 		es.onmessage = (evt: MessageEvent<string>) => {
 			try {
 				if (typeof evt.data !== 'string') return;
 				const next = JSON.parse(evt.data) as ScanProgressState;
-				const nowActive = next.isScanning || next.isEnriching;
-				scanState = next;
-				if (prevActive && !nowActive) {
-					void refreshLibrary();
-					void refreshQueue();
-					void refreshFolders();
-					void refreshSettings();
-				} else if (nowActive && next.enrichmentProcessed > 0) {
-					void refreshQueue();
-				}
-				prevActive = nowActive;
+				applyScanState(next);
 			} catch {
 				// Ignore malformed event
 			}
 		};
 
 		return () => es.close();
+	});
+
+	// Fallback status sync while a scan or enrichment is active (handles fast-fail races or dropped SSE)
+	$effect(() => {
+		if (!isHost || typeof window === 'undefined') return;
+		if (!scanState?.isScanning && !scanState?.isEnriching) return;
+
+		let disposed = false;
+		const pollStatus = async () => {
+			try {
+				const res = await fetch('/api/admin/scan/status');
+				if (!res.ok || disposed) return;
+				const next = (await res.json()) as ScanProgressState;
+				applyScanState(next);
+			} catch {
+				// Ignore transient network errors
+			}
+		};
+
+		const initialTimer = setTimeout(() => void pollStatus(), 250);
+		const intervalTimer = setInterval(() => void pollStatus(), 1500);
+		return () => {
+			disposed = true;
+			clearTimeout(initialTimer);
+			clearInterval(intervalTimer);
+		};
 	});
 
 	// Data Refreshers
@@ -515,7 +558,22 @@
 		});
 		if (res.ok) {
 			const payload = (await res.json()) as { state: ScanProgressState };
-			scanState = payload.state;
+			applyScanState(payload.state);
+		} else {
+			const statusRes = await fetch('/api/admin/scan/status').catch(() => null);
+			if (statusRes?.ok) {
+				applyScanState((await statusRes.json()) as ScanProgressState);
+			}
+		}
+	}
+
+	async function cancelScan() {
+		if (!isHost) return;
+		const res = await fetch('/api/admin/scan/cancel', { method: 'POST' });
+		if (res.ok) {
+			const payload = (await res.json()) as { state: ScanProgressState };
+			applyScanState(payload.state);
+			await Promise.all([refreshLibrary(), refreshFolders(), refreshQueue()]);
 		}
 	}
 
@@ -1064,13 +1122,22 @@
 							{scanState.currentItem || 'Scanning library...'} ({scanState.percent}%)
 						</span>
 					</div>
-					<button
-						type="button"
-						onclick={openFoldersModal}
-						class="font-semibold text-lt-accent-soft-fg hover:underline dark:text-dk-accent-soft-fg"
-					>
-						View Live Progress
-					</button>
+					<div class="flex items-center gap-3">
+						<button
+							type="button"
+							onclick={cancelScan}
+							class="rounded-lg bg-rose-600/15 px-2.5 py-1 font-semibold text-rose-800 hover:bg-rose-600/25 dark:bg-rose-500/20 dark:text-rose-300"
+						>
+							Stop Scan
+						</button>
+						<button
+							type="button"
+							onclick={openFoldersModal}
+							class="font-semibold text-lt-accent-soft-fg hover:underline dark:text-dk-accent-soft-fg"
+						>
+							View Live Progress
+						</button>
+					</div>
 				</div>
 			</div>
 		{/if}
@@ -1794,13 +1861,6 @@
 	onOpenEdit={(m: MovieDto) => openFixMatch(m)}
 	onToggleWatched={toggleMovieWatched}
 	onDeleteMovie={deleteMovie}
-	onMovieUpdated={async (updated: MovieDto) => {
-		movies = movies.map((m) => (m.id === updated.id ? updated : m));
-		if (activeMovie?.id === updated.id) {
-			activeMovie = updated;
-		}
-		await refreshFolders();
-	}}
 />
 
 <VideoPlayerModal
@@ -1820,6 +1880,7 @@
 		onClose={() => closeTopOverlay('folders')}
 		onFoldersChanged={refreshFolders}
 		onStartScan={startScan}
+		onCancelScan={cancelScan}
 		onOpenQueue={openQueueModal}
 	/>
 

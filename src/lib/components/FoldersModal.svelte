@@ -8,6 +8,7 @@
 	import Loader2 from 'lucide-svelte/icons/loader-circle';
 	import Play from 'lucide-svelte/icons/play';
 	import RefreshCw from 'lucide-svelte/icons/refresh-cw';
+	import Square from 'lucide-svelte/icons/square';
 	import Trash2 from 'lucide-svelte/icons/trash-2';
 	import X from 'lucide-svelte/icons/x';
 	import type { FolderDto, ScanProgressState } from '#lib/shared/types';
@@ -26,6 +27,7 @@
 		onClose,
 		onFoldersChanged,
 		onStartScan,
+		onCancelScan,
 		onOpenQueue
 	}: {
 		open: boolean;
@@ -34,6 +36,7 @@
 		onClose: () => void;
 		onFoldersChanged: () => Promise<void>;
 		onStartScan: (folderIds?: string[]) => Promise<void>;
+		onCancelScan: () => Promise<void>;
 		onOpenQueue: () => void;
 	} = $props();
 
@@ -299,20 +302,32 @@
 						>
 							Configured Sources ({folders.length})
 						</h4>
-						<button
-							type="button"
-							disabled={scanState?.isScanning || folders.filter((f) => f.enabled).length === 0}
-							onclick={() => onStartScan()}
-							class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
-						>
-							{#if scanState?.isScanning}
-								<Loader2 class="h-3.5 w-3.5 animate-spin" />
-								Scanning...
-							{:else}
-								<Play class="h-3.5 w-3.5 fill-current" />
-								Scan All Enabled Folders
+						<div class="flex flex-wrap items-center gap-2">
+							{#if scanState?.isScanning || scanState?.isEnriching}
+								<button
+									type="button"
+									onclick={() => onCancelScan()}
+									class="inline-flex items-center gap-1.5 rounded-xl bg-rose-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-rose-700"
+								>
+									<Square class="h-3 w-3 fill-current" />
+									Stop Scan
+								</button>
 							{/if}
-						</button>
+							<button
+								type="button"
+								disabled={scanState?.isScanning || folders.filter((f) => f.enabled).length === 0}
+								onclick={() => onStartScan()}
+								class="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-lt-accent-fg hover:bg-emerald-700 disabled:opacity-50 dark:bg-emerald-500 dark:text-dk-bg dark:hover:bg-emerald-400"
+							>
+								{#if scanState?.isScanning}
+									<Loader2 class="h-3.5 w-3.5 animate-spin" />
+									Scanning...
+								{:else}
+									<Play class="h-3.5 w-3.5 fill-current" />
+									Scan All Enabled Folders
+								{/if}
+							</button>
+						</div>
 					</div>
 
 					{#if folders.length === 0}

@@ -5,7 +5,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 
 vi.mock('$app/env/private', () => ({ DATABASE_URL: 'file::memory:' }));
 
-import { discoverMoviesInDirectory, isJunkVideoFilename } from './discovery';
+import {
+	discoverMoviesInDirectory,
+	isJunkVideoFilename,
+	ScanAbortedError,
+	withTimeoutAndAbort
+} from './discovery';
 import { scoreRelinkCandidate } from './scanner';
 import { isLocalhostAddress } from './security';
 
@@ -213,5 +218,19 @@ describe('scoreRelinkCandidate', () => {
 			]
 		);
 		expect(unrelatedScore).toBe(0);
+	});
+});
+
+describe('withTimeoutAndAbort', () => {
+	it('rejects with timeout error when filesystem call stalls and rejects with ScanAbortedError when cancelled', async () => {
+		const neverResolving = new Promise<string>(() => {});
+		await expect(
+			withTimeoutAndAbort(neverResolving, 25, undefined, 'Timed out accessing drive')
+		).rejects.toThrow('Timed out accessing drive');
+
+		const controller = new AbortController();
+		const pending = withTimeoutAndAbort(neverResolving, 5000, controller.signal);
+		controller.abort();
+		await expect(pending).rejects.toBeInstanceOf(ScanAbortedError);
 	});
 });

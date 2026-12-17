@@ -14,11 +14,15 @@ import {
 import {
 	discoverMoviesInDirectory,
 	isHiddenOrSystemDirName,
-	isJunkVideoFilename,
+	ScanAbortedError,
+	withTimeoutAndAbort,
 	type DiscoveredMovieCandidate
 } from './discovery';
 import { getActiveProfileId } from './profiles';
-import { ALL_VIDEO_EXTENSIONS, type ScanLogEntry, type ScanProgressState } from '#lib/shared/types';
+import { type ScanLogEntry, type ScanProgressState } from '#lib/shared/types';
+
+const FOLDER_ACCESS_TIMEOUT_MS = 5000;
+const FILE_CHECK_TIMEOUT_MS = 3000;
 
 const execFileAsync = promisify(execFile);
 
@@ -27,19 +31,11 @@ export interface DirectoryEntry {
 	path: string;
 }
 
-export interface VideoFileEntry {
-	name: string;
-	path: string;
-	extension: string;
-	sizeBytes: number;
-}
-
 export interface DirectoryBrowseResult {
 	currentPath: string | null;
 	parentPath: string | null;
 	drives: DirectoryEntry[];
 	directories: DirectoryEntry[];
-	videoFiles?: VideoFileEntry[];
 }
 
 async function listWindowsDrives(): Promise<DirectoryEntry[]> {
@@ -60,10 +56,7 @@ async function listWindowsDrives(): Promise<DirectoryEntry[]> {
 	return drives;
 }
 
-export async function browseDirectories(
-	targetPath?: string,
-	options: { includeFiles?: boolean } = {}
-): Promise<DirectoryBrowseResult> {
+export async function browseDirectories(targetPath?: string): Promise<DirectoryBrowseResult> {
 	const isWindows = process.platform === 'win32';
 	const drives = isWindows ? await listWindowsDrives() : [{ name: '/', path: '/' }];
 
@@ -72,8 +65,7 @@ export async function browseDirectories(
 			currentPath: null,
 			parentPath: null,
 			drives,
-			directories: drives,
-			...(options.includeFiles ? { videoFiles: [] } : {})
+			directories: drives
 		};
 	}
 
@@ -81,38 +73,16 @@ export async function browseDirectories(
 	const entries = await fs.readdir(resolved, { withFileTypes: true });
 
 	const directories: DirectoryEntry[] = [];
-	const videoFiles: VideoFileEntry[] = [];
-
 	for (const entry of entries) {
-		if (entry.isDirectory()) {
-			if (isHiddenOrSystemDirName(entry.name)) continue;
-			directories.push({
-				name: entry.name,
-				path: path.join(resolved, entry.name)
-			});
-			continue;
-		}
-
-		if (options.includeFiles && entry.isFile()) {
-			const ext = path.extname(entry.name).toLowerCase();
-			if (!ALL_VIDEO_EXTENSIONS.has(ext) || isJunkVideoFilename(entry.name)) continue;
-			const fullPath = path.join(resolved, entry.name);
-			try {
-				const st = await fs.stat(fullPath);
-				videoFiles.push({
-					name: entry.name,
-					path: fullPath,
-					extension: ext,
-					sizeBytes: st.size
-				});
-			} catch {
-				// Skip unreadable file
-			}
-		}
+		if (!entry.isDirectory()) continue;
+		if (isHiddenOrSystemDirName(entry.name)) continue;
+		directories.push({
+			name: entry.name,
+			path: path.join(resolved, entry.name)
+		});
 	}
 
 	directories.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
-	videoFiles.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }));
 
 	const parsed = path.parse(resolved);
 	const parentPath = parsed.root === resolved ? null : path.dirname(resolved);
@@ -121,8 +91,7 @@ export async function browseDirectories(
 		currentPath: resolved,
 		parentPath,
 		drives,
-		directories,
-		...(options.includeFiles ? { videoFiles } : {})
+		directories
 	};
 }
 
@@ -253,13 +222,18 @@ export function scoreRelinkCandidate(
 	return 0;
 }
 
-async function anyFileExistsOnDisk(files: Array<{ filePath: string }>): Promise<boolean> {
+async function anyFileExistsOnDisk(
+	files: Array<{ filePath: string }>,
+	signal?: AbortSignal
+): Promise<boolean> {
 	for (const f of files) {
+		if (signal?.aborted) throw new ScanAbortedError();
 		try {
-			await fs.access(f.filePath);
+			await withTimeoutAndAbort(fs.access(f.filePath), FILE_CHECK_TIMEOUT_MS, signal);
 			return true;
-		} catch {
-			// File not present at old path
+		} catch (err) {
+			if (err instanceof ScanAbortedError) throw err;
+			// File not present or timed out at old path
 		}
 	}
 	return false;
@@ -273,6 +247,7 @@ export const scanEmitter = new EventEmitter();
 scanEmitter.setMaxListeners(50);
 
 const scanState: ScanProgressState = {
+	seq: 0,
 	isScanning: false,
 	isEnriching: false,
 	totalDiscovered: 0,
@@ -299,6 +274,35 @@ const scanState: ScanProgressState = {
 const enrichmentQueue: string[] = [];
 const enrichmentQueuedSet = new Set<string>();
 let enrichmentRunning = false;
+let activeScanRunId = 0;
+let scanSeq = 0;
+let scanAbortController: AbortController | null = null;
+let enrichmentAbortController: AbortController | null = null;
+
+export function cancelLibraryScan(): { cancelled: boolean } {
+	if (!scanState.isScanning && !scanState.isEnriching) {
+		return { cancelled: false };
+	}
+
+	activeScanRunId += 1;
+	scanAbortController?.abort();
+	scanAbortController = null;
+	enrichmentAbortController?.abort();
+	enrichmentAbortController = null;
+
+	enrichmentQueue.length = 0;
+	enrichmentQueuedSet.clear();
+	enrichmentRunning = false;
+
+	scanState.isScanning = false;
+	scanState.isEnriching = false;
+	scanState.phase = 'complete';
+	scanState.currentItem = 'Stopped';
+	pushScanLog('warn', 'Scan stopped by user.');
+	emitProgress();
+
+	return { cancelled: true };
+}
 
 function pushScanLog(level: ScanLogEntry['level'], message: string): void {
 	const entry: ScanLogEntry = {
@@ -312,6 +316,7 @@ function pushScanLog(level: ScanLogEntry['level'], message: string): void {
 }
 
 function emitProgress(): void {
+	scanState.seq = ++scanSeq;
 	scanEmitter.emit('progress', getScanProgressState());
 }
 
@@ -326,6 +331,8 @@ export function getScanProgressState(): ScanProgressState {
 async function runEnrichmentWorker(): Promise<void> {
 	if (enrichmentRunning) return;
 	enrichmentRunning = true;
+	const controller = new AbortController();
+	enrichmentAbortController = controller;
 	scanState.isEnriching = true;
 	if (!scanState.isScanning) {
 		scanState.phase = 'enriching';
@@ -334,17 +341,19 @@ async function runEnrichmentWorker(): Promise<void> {
 
 	try {
 		while (enrichmentQueue.length > 0) {
+			if (controller.signal.aborted) break;
 			const movieId = enrichmentQueue.shift()!;
 			enrichmentQueuedSet.delete(movieId);
 
 			const rows = await db.select().from(movies).where(eq(movies.id, movieId));
 			const movie = rows[0];
-			if (!movie) continue;
+			if (!movie || controller.signal.aborted) continue;
 
 			scanState.currentItem = `Enriching: ${movie.parsedTitle}${movie.parsedYear ? ` (${movie.parsedYear})` : ''}`;
 			emitProgress();
 
 			const result = await enrichSingleMovie(movieId);
+			if (controller.signal.aborted) break;
 			scanState.enrichmentProcessed += 1;
 			scanState.summary.enrichedCount += 1;
 
@@ -371,18 +380,23 @@ async function runEnrichmentWorker(): Promise<void> {
 			emitProgress();
 		}
 	} finally {
-		enrichmentRunning = false;
-		scanState.isEnriching = false;
-		if (!scanState.isScanning) {
-			scanState.phase = 'complete';
-			scanState.percent = 100;
-			scanState.currentItem = 'Idle';
-			pushScanLog(
-				'success',
-				`Metadata enrichment finished (${scanState.summary.enrichedCount} item(s)).`
-			);
+		if (enrichmentAbortController === controller) {
+			enrichmentAbortController = null;
 		}
-		emitProgress();
+		if (!controller.signal.aborted) {
+			enrichmentRunning = false;
+			scanState.isEnriching = false;
+			if (!scanState.isScanning) {
+				scanState.phase = 'complete';
+				scanState.percent = 100;
+				scanState.currentItem = 'Idle';
+				pushScanLog(
+					'success',
+					`Metadata enrichment finished (${scanState.summary.enrichedCount} item(s)).`
+				);
+			}
+			emitProgress();
+		}
 	}
 }
 
@@ -426,6 +440,7 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 	}
 
 	// Reset scan state
+	scanState.seq = ++scanSeq;
 	scanState.isScanning = true;
 	scanState.phase = 'scanning';
 	scanState.totalDiscovered = 0;
@@ -447,6 +462,11 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 	scanState.omdbRateLimited = rateState.limited;
 	scanState.omdbRateLimitedMessage = rateState.message;
 
+	const runId = ++activeScanRunId;
+	const controller = new AbortController();
+	scanAbortController = controller;
+	const isRunCancelled = () => runId !== activeScanRunId || controller.signal.aborted;
+
 	pushScanLog('info', `Scanning ${targetFolders.length} library folder(s)...`);
 
 	// Run asynchronously so the API trigger returns immediately and SSE streams progress
@@ -463,22 +483,41 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 			const seenMatchKeysInScan = new Set<string>();
 
 			for (const folder of targetFolders) {
+				if (isRunCancelled()) return;
 				scanState.currentItem = `Walking: ${folder.path}`;
 				emitProgress();
 
 				try {
-					await fs.access(folder.path);
-				} catch {
+					const stat = await withTimeoutAndAbort(
+						fs.stat(folder.path),
+						FOLDER_ACCESS_TIMEOUT_MS,
+						controller.signal,
+						`Timed out accessing folder: ${folder.path}`
+					);
+					if (!stat.isDirectory()) {
+						pushScanLog(
+							'warn',
+							`Folder path is not a directory: ${folder.path} (existing movies will be marked missing unless found in another folder)`
+						);
+						continue;
+					}
+				} catch (err) {
+					if (err instanceof ScanAbortedError || isRunCancelled()) return;
+					const msg = err instanceof Error ? err.message : String(err);
 					pushScanLog(
 						'warn',
-						`Folder unreachable on PC / device: ${folder.path} (existing movies will be marked missing unless found in another folder)`
+						`Folder unreachable on PC / device (${msg}): ${folder.path} (existing movies will be marked missing unless found in another folder)`
 					);
 					continue;
 				}
 
 				const candidates = await discoverMoviesInDirectory(folder.path, {
-					onLog: (msg) => pushScanLog('warn', msg)
+					signal: controller.signal,
+					onLog: (msg) => {
+						if (!isRunCancelled()) pushScanLog('warn', msg);
+					}
 				});
+				if (isRunCancelled()) return;
 				for (const candidate of candidates) {
 					if (seenMatchKeysInScan.has(candidate.matchKey)) continue;
 					seenMatchKeysInScan.add(candidate.matchKey);
@@ -526,6 +565,7 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 
 			// Pass 1: Match exact locations (matchKey)
 			for (const item of allCandidates) {
+				if (isRunCancelled()) return;
 				const existing = movieByMatchKey.get(item.candidate.matchKey);
 				if (!existing) {
 					unmatchedCandidates.push(item);
@@ -571,6 +611,7 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 			// Pass 2: Relink moved / previously missing movies found in a different folder location
 			const trulyNewCandidates: typeof allCandidates = [];
 			for (const item of unmatchedCandidates) {
+				if (isRunCancelled()) return;
 				scanState.currentItem = item.candidate.originalTitle;
 
 				let bestMovie: MovieRow | null = null;
@@ -595,7 +636,8 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 				if (bestMovie && !bestMovie.isMissing && !scannedFolderIds.has(bestMovie.folderId)) {
 					// Movie belongs to a folder not scanned in this run; only relink if its old files are actually gone
 					const oldFiles = filesByMovieId.get(bestMovie.id) ?? [];
-					const stillExists = await anyFileExistsOnDisk(oldFiles);
+					const stillExists = await anyFileExistsOnDisk(oldFiles, controller.signal);
+					if (isRunCancelled()) return;
 					if (stillExists) {
 						canRelink = false;
 					}
@@ -651,6 +693,7 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 
 			// Pass 3: Insert genuinely new movie candidates
 			for (const item of trulyNewCandidates) {
+				if (isRunCancelled()) return;
 				const now = Date.now();
 				const newId = crypto.randomUUID();
 				scanState.currentItem = item.candidate.originalTitle;
@@ -730,6 +773,7 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 				);
 			}
 
+			if (isRunCancelled()) return;
 			scanState.isScanning = false;
 			if (newlyCreatedIds.length > 0) {
 				pushScanLog(
@@ -745,10 +789,18 @@ export async function startLibraryScan(targetFolderIds?: string[]): Promise<{
 				emitProgress();
 			}
 		} catch (err) {
+			if (err instanceof ScanAbortedError || isRunCancelled()) return;
 			scanState.isScanning = false;
 			scanState.phase = 'error';
 			pushScanLog('error', `Scan failed: ${err instanceof Error ? err.message : String(err)}`);
 			emitProgress();
+		} finally {
+			if (scanAbortController === controller) {
+				scanAbortController = null;
+			}
+			if (!isRunCancelled()) {
+				scanState.isScanning = false;
+			}
 		}
 	})();
 
@@ -797,11 +849,15 @@ export async function startFetchMissingRatings(): Promise<{
 
 	void (async () => {
 		enrichmentRunning = true;
+		const controller = new AbortController();
+		enrichmentAbortController = controller;
 		try {
 			for (const target of targets) {
+				if (controller.signal.aborted) break;
 				scanState.currentItem = `Fetching rating: ${target.title}`;
 				emitProgress();
 				const res = await fetchMissingOmdbRatingsForMovie(target.id);
+				if (controller.signal.aborted) break;
 				scanState.enrichmentProcessed += 1;
 				scanState.percent = Math.round((scanState.enrichmentProcessed / targets.length) * 100);
 				if (res.rateLimited) {
@@ -816,12 +872,17 @@ export async function startFetchMissingRatings(): Promise<{
 				emitProgress();
 			}
 		} finally {
-			enrichmentRunning = false;
-			scanState.isEnriching = false;
-			scanState.phase = 'complete';
-			scanState.percent = 100;
-			scanState.currentItem = 'Complete';
-			emitProgress();
+			if (enrichmentAbortController === controller) {
+				enrichmentAbortController = null;
+			}
+			if (!controller.signal.aborted) {
+				enrichmentRunning = false;
+				scanState.isEnriching = false;
+				scanState.phase = 'complete';
+				scanState.percent = 100;
+				scanState.currentItem = 'Complete';
+				emitProgress();
+			}
 		}
 	})();
 

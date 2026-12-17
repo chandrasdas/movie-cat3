@@ -7,9 +7,8 @@ export const GET: RequestHandler = async (event) => {
 	const denied = forbidIfRemote(event);
 	if (denied) return denied;
 	const targetPath = event.url.searchParams.get('path') ?? undefined;
-	const includeFiles = event.url.searchParams.get('includeFiles') === '1';
 	try {
-		const result = await browseDirectories(targetPath, { includeFiles });
+		const result = await browseDirectories(targetPath);
 		return json(result);
 	} catch (err) {
 		return json(

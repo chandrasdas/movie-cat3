@@ -5,6 +5,7 @@ import { detectMultiPart, parseTitleAndYear } from '#lib/shared/parser';
 
 export const MIN_VIDEO_SIZE_BYTES = 50 * 1024 * 1024; // 50 MB
 const MAX_SCAN_DEPTH = 8;
+const DEFAULT_IO_TIMEOUT_MS = 8000;
 
 const SYSTEM_DIR_NAMES = new Set([
 	'$recycle.bin',
@@ -56,6 +57,68 @@ export function isJunkVideoFilename(fileName: string): boolean {
 	return /(?:^|[\s._-])(sample|trailer)(?:[\s._-]|$)/i.test(stem);
 }
 
+export class ScanAbortedError extends Error {
+	constructor() {
+		super('Scan aborted');
+		this.name = 'ScanAbortedError';
+	}
+}
+
+export function withTimeoutAndAbort<T>(
+	promise: Promise<T>,
+	timeoutMs: number,
+	signal?: AbortSignal,
+	timeoutMessage = 'Filesystem operation timed out'
+): Promise<T> {
+	if (signal?.aborted) {
+		return Promise.reject(new ScanAbortedError());
+	}
+
+	return new Promise<T>((resolve, reject) => {
+		let settled = false;
+
+		const cleanup = () => {
+			clearTimeout(timer);
+			if (signal) {
+				signal.removeEventListener('abort', onAbort);
+			}
+		};
+
+		const onAbort = () => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(new ScanAbortedError());
+		};
+
+		const timer = setTimeout(() => {
+			if (settled) return;
+			settled = true;
+			cleanup();
+			reject(new Error(timeoutMessage));
+		}, timeoutMs);
+
+		if (signal) {
+			signal.addEventListener('abort', onAbort, { once: true });
+		}
+
+		promise.then(
+			(val) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				resolve(val);
+			},
+			(err) => {
+				if (settled) return;
+				settled = true;
+				cleanup();
+				reject(err instanceof Error ? err : new Error(String(err)));
+			}
+		);
+	});
+}
+
 export interface DiscoveredFile {
 	fileName: string;
 	filePath: string;
@@ -77,18 +140,25 @@ export interface DiscoveredMovieCandidate {
 
 async function findFolderJpgPath(
 	dirPath: string,
-	dirEntries: import('node:fs').Dirent[]
+	dirEntries: import('node:fs').Dirent[],
+	ioTimeoutMs: number,
+	signal?: AbortSignal
 ): Promise<string | null> {
 	for (const entry of dirEntries) {
-		if (!entry.isDirectory() && entry.name.toLowerCase() === 'folder.jpg') {
+		if (
+			!entry.isDirectory() &&
+			!entry.isSymbolicLink() &&
+			entry.name.toLowerCase() === 'folder.jpg'
+		) {
 			return path.join(dirPath, entry.name);
 		}
 	}
 	try {
 		const directPath = path.join(dirPath, 'folder.jpg');
-		const st = await fs.stat(directPath);
+		const st = await withTimeoutAndAbort(fs.stat(directPath), ioTimeoutMs, signal);
 		if (st.isFile()) return directPath;
-	} catch {
+	} catch (err) {
+		if (err instanceof ScanAbortedError) throw err;
 		// Not present
 	}
 	return null;
@@ -102,21 +172,41 @@ export async function discoverMoviesInDirectory(
 	options: {
 		minSizeBytes?: number;
 		maxDepth?: number;
+		ioTimeoutMs?: number;
+		signal?: AbortSignal;
 		onLog?: (msg: string) => void;
 	} = {}
 ): Promise<DiscoveredMovieCandidate[]> {
 	const minSizeBytes = options.minSizeBytes ?? MIN_VIDEO_SIZE_BYTES;
 	const maxDepth = options.maxDepth ?? MAX_SCAN_DEPTH;
+	const ioTimeoutMs = options.ioTimeoutMs ?? DEFAULT_IO_TIMEOUT_MS;
+	const signal = options.signal;
 	const results: DiscoveredMovieCandidate[] = [];
+	const visitedDirs = new Set<string>();
 
 	async function walk(currentDir: string, depth: number): Promise<void> {
+		if (signal?.aborted) throw new ScanAbortedError();
 		if (depth > maxDepth) return;
+
+		const normalizedKey = path.resolve(currentDir).toLowerCase();
+		if (visitedDirs.has(normalizedKey)) return;
+		visitedDirs.add(normalizedKey);
 
 		let entries: import('node:fs').Dirent[];
 		try {
-			entries = await fs.readdir(currentDir, { withFileTypes: true });
-		} catch {
-			options.onLog?.(`Skipped unreadable directory: ${currentDir}`);
+			entries = await withTimeoutAndAbort(
+				fs.readdir(currentDir, { withFileTypes: true }),
+				ioTimeoutMs,
+				signal,
+				`Timed out reading directory: ${currentDir}`
+			);
+		} catch (err) {
+			if (err instanceof ScanAbortedError) throw err;
+			options.onLog?.(
+				err instanceof Error && err.message.startsWith('Timed out')
+					? `${err.message} (disconnected or slow drive?)`
+					: `Skipped unreadable directory: ${currentDir}`
+			);
 			return;
 		}
 
@@ -124,6 +214,9 @@ export async function discoverMoviesInDirectory(
 		const subdirs: string[] = [];
 
 		for (const entry of entries) {
+			if (signal?.aborted) throw new ScanAbortedError();
+			if (entry.isSymbolicLink()) continue;
+
 			const fullPath = path.join(currentDir, entry.name);
 			if (entry.isDirectory()) {
 				if (!isHiddenOrSystemDirName(entry.name) && !isAuxiliaryMovieSubdirName(entry.name)) {
@@ -138,7 +231,12 @@ export async function discoverMoviesInDirectory(
 			if (isJunkVideoFilename(entry.name)) continue;
 
 			try {
-				const st = await fs.stat(fullPath);
+				const st = await withTimeoutAndAbort(
+					fs.stat(fullPath),
+					ioTimeoutMs,
+					signal,
+					`Timed out reading file: ${fullPath}`
+				);
 				if (st.size < minSizeBytes) continue;
 				directVideoFiles.push({
 					fileName: entry.name,
@@ -147,8 +245,9 @@ export async function discoverMoviesInDirectory(
 					sizeBytes: st.size,
 					partIndex: 0
 				});
-			} catch {
-				// Skip inaccessible file
+			} catch (err) {
+				if (err instanceof ScanAbortedError) throw err;
+				// Skip inaccessible or timed-out file
 			}
 		}
 
@@ -202,7 +301,7 @@ export async function discoverMoviesInDirectory(
 				}
 			}
 
-			const folderJpgPath = await findFolderJpgPath(currentDir, entries);
+			const folderJpgPath = await findFolderJpgPath(currentDir, entries, ioTimeoutMs, signal);
 			results.push({
 				matchKey: path.resolve(currentDir).toLowerCase(),
 				originalTitle: folderName,

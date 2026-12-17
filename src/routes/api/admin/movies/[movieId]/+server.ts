@@ -4,7 +4,7 @@ import type { RequestHandler } from './$types';
 import { db, ensureDatabaseReady } from '#lib/server/db';
 import { movies } from '#lib/server/db/schema';
 import { deleteCachedImages, downloadAndCacheImage } from '#lib/server/cache';
-import { getMovieDtoById, relocateMovieToPath, RelocateMovieError } from '#lib/server/movies';
+import { getMovieDtoById } from '#lib/server/movies';
 import { forbidIfRemote } from '#lib/server/security';
 import { normalizeGenres } from '#lib/shared/genres';
 import type { MovieStatus, SearchMatchResult } from '#lib/shared/types';
@@ -24,7 +24,6 @@ export const PATCH: RequestHandler = async (event) => {
 	const body = (await event.request.json().catch(() => ({}))) as {
 		status?: MovieStatus;
 		watched?: boolean;
-		relocatePath?: string;
 		linkMatch?: SearchMatchResult;
 		manualEdit?: {
 			title?: string;
@@ -46,21 +45,6 @@ export const PATCH: RequestHandler = async (event) => {
 			preferLocalFolderJpg?: boolean;
 		};
 	};
-
-	if (typeof body.relocatePath === 'string') {
-		try {
-			const dto = await relocateMovieToPath(movieId, body.relocatePath);
-			return json({ movie: dto });
-		} catch (err) {
-			if (err instanceof RelocateMovieError) {
-				return json({ message: err.message }, { status: err.status });
-			}
-			return json(
-				{ message: err instanceof Error ? err.message : 'Could not relocate movie.' },
-				{ status: 400 }
-			);
-		}
-	}
 
 	const now = Date.now();
 	const updates: Partial<typeof movies.$inferInsert> = {

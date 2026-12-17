@@ -105,6 +105,7 @@ export interface ScanLogEntry {
 }
 
 export interface ScanProgressState {
+	seq?: number;
 	isScanning: boolean;
 	isEnriching: boolean;
 	totalDiscovered: number;
